@@ -45,7 +45,7 @@ def main(argv=None):
     cfg = send.Config(a.config)
     tx = send.SmtpTransport(cfg, send.load_secrets(cfg.secrets))
     inboxes = [i for i in cfg.inboxes if not a.only or i["address"] == a.only.lower()]
-    ok = 0
+    ok = ok_main = 0
     jobs = [(ib, a.to) for ib in inboxes]
     if a.bounce and inboxes:
         ib = inboxes[0]
@@ -61,6 +61,7 @@ def main(argv=None):
             tx.send(ib, msg)
             res = "sent"
             ok += 1
+            ok_main += to == a.to
         except smtplib.SMTPRecipientsRefused as e:
             res = "refused %s" % next(iter(e.recipients.values()))[0]
         except smtplib.SMTPAuthenticationError as e:
@@ -70,7 +71,7 @@ def main(argv=None):
         print("%-30s -> %-55s %s  %s" % (ib["address"], to, res, msg["Message-ID"]), flush=True)
         time.sleep(a.pause)
     print("smoke: %d/%d accepted by Zoho" % (ok, len(jobs)))
-    return 0 if ok == len(inboxes) else 1
+    return 0 if ok_main == len(inboxes) else 1
 
 
 if __name__ == "__main__":
