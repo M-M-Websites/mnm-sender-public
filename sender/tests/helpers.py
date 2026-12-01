@@ -50,7 +50,12 @@ class Sandbox:
             for e in suppression or []:
                 w.writerow([e, "test", "2026-11-20"])
         with open(os.path.join(self.root, "leads.csv"), "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=["business_name", "email", "state", "email_status"])
+            fields = ["business_name", "email", "state", "email_status"]
+            for r in leads or []:
+                for k in r:
+                    if k not in fields:
+                        fields.append(k)
+            w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
             w.writeheader()
             for r in leads or []:
                 w.writerow(r)

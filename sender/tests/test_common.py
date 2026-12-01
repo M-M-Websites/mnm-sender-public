@@ -89,6 +89,47 @@ class HistoryAndSuppression(unittest.TestCase):
         self.assertFalse(C.add_suppression(p, "new@q.com", "opt-out reply", "2026-12-14"))
         self.assertEqual(len(self.sb.suppression()), 3)
 
+    def test_email_case_and_whitespace(self):
+        self.assertEqual(C.norm_email("  A@X.COM  "), "a@x.com")
+        h = C.History(self.sb.path("leads.csv"), self.sb.path("queue.json"), self.sb.path("sender", "send-log.csv"))
+        self.assertEqual(h.contacted("  A@X.COM  ", "other biz"), "email already contacted")
+
+    def test_phone_and_business_city(self):
+        sb = Sandbox(leads=[
+            {"business_name": "Ace Plumbing LLC", "email": "ace@one.com", "state": "TX",
+             "email_status": "sent", "city": "Dallas", "phone": "(214) 555-0100"},
+            {"business_name": "Queued Only", "email": "q@x.com", "state": "GA", "email_status": "queued",
+             "city": "Atlanta", "phone": "4045550199"},
+        ])
+        try:
+            h = C.History(sb.path("leads.csv"), sb.path("queue.json"), sb.path("sender", "send-log.csv"))
+            self.assertEqual(h.contacted("new@z.com", "Other Co", phone="1-214-555-0100"),
+                             "phone already contacted")
+            self.assertEqual(h.contacted("new@z.com", "Ace Plumbing", city="Dallas"),
+                             "business already contacted")
+            # queued-only phone/business must not block
+            self.assertIsNone(h.contacted("fresh@z.com", "Queued Only", city="Atlanta", phone="4045550199"))
+            # same name in a different city is still blocked by business name (safer)
+            self.assertEqual(h.contacted("new@z.com", "Ace Plumbing", city="Houston"),
+                             "business already contacted")
+        finally:
+            sb.cleanup()
+
+    def test_norm_phone(self):
+        self.assertEqual(C.norm_phone("(214) 555-0100"), "2145550100")
+        self.assertEqual(C.norm_phone("1-214-555-0100"), "2145550100")
+        self.assertEqual(C.norm_phone("555-01"), "")
+
+    def test_bounced_lead_email_is_blocked_but_not_the_business(self):
+        sb = Sandbox(leads=[{"business_name": "Gone Shop", "email": "gone@shop.com", "state": "GA",
+                             "email_status": "bounced", "city": "Atlanta", "phone": "4045550111"}])
+        try:
+            h = C.History(sb.path("leads.csv"), sb.path("queue.json"), sb.path("sender", "send-log.csv"))
+            self.assertEqual(h.contacted("gone@shop.com", "Other"), "email already contacted")
+            self.assertIsNone(h.contacted("new@shop.com", "Gone Shop", city="Atlanta", phone="4045550111"))
+        finally:
+            sb.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

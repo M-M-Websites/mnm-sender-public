@@ -38,9 +38,6 @@ def main(argv=None):
     ap.add_argument("--tag", default="test")
     ap.add_argument("--only")
     ap.add_argument("--bounce", action="store_true")
-    ap.add_argument("--followup", action="store_true",
-                    help="after the test email, also send follow-ups 1 and 2 right away in the same thread "
-                         "(real build_message(step=N): Re: subject + In-Reply-To/References + follow-up footer)")
     ap.add_argument("--pause", type=float, default=4.0)
     a = ap.parse_args(argv)
     if not is_internal(a.to):
@@ -65,16 +62,6 @@ def main(argv=None):
             res = "sent"
             ok += 1
             ok_main += to == a.to
-            if a.followup and to == a.to:
-                item["message_id"] = msg["Message-ID"]
-                for step in (1, 2):
-                    time.sleep(a.pause)
-                    fm = send.build_message(item, ib, cfg, datetime.now(timezone.utc), step=step)
-                    try:
-                        tx.send(ib, fm)
-                        print("%-30s -> follow-up %d sent, in-reply-to first message  %s" % (ib["address"], step, fm["Message-ID"]), flush=True)
-                    except Exception as e:
-                        print("%-30s -> follow-up %d FAIL(%s)" % (ib["address"], step, type(e).__name__), flush=True)
         except smtplib.SMTPRecipientsRefused as e:
             res = "refused %s" % next(iter(e.recipients.values()))[0]
         except smtplib.SMTPAuthenticationError as e:

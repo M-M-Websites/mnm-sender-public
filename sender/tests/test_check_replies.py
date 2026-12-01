@@ -103,7 +103,9 @@ class Apply(unittest.TestCase):
             rows = {r["email"]: r["reason"] for r in sb.suppression()}
             self.assertEqual(set(rows), {"already@x.com", "gone@shop.com", "owner@shiny.com"})
             self.assertTrue(rows["gone@shop.com"].startswith("bounce"))
-            self.assertEqual(R.apply_results(res, p, "2026-12-14"), 0)  # idempotent
+            self.assertTrue(C.is_suppressed("GONE@shop.com", C.load_suppression(p)))
+            self.assertFalse(C.is_suppressed("full@shop.com", C.load_suppression(p)))  # soft bounce stays off the list
+            self.assertEqual(R.apply_results(res, p, "2026-12-14"), 0)  # idempotent, stays on the list
         finally:
             sb.cleanup()
 

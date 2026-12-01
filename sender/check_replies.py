@@ -133,7 +133,7 @@ def classify(msg, our_sent=None):
 
 
 def apply_results(results, suppression_path, today, dry_run=False):
-    """Write hard bounces + opt-outs to suppression.csv. Returns count added."""
+    """Write hard/permanent bounces + opt-outs to suppression.csv (permanent do-not-email list). Soft bounces are not added. Returns count added."""
     added = 0
     for r in results:
         if r["kind"] in ("hard_bounce", "opt_out") and r["email"]:
@@ -146,9 +146,10 @@ def apply_results(results, suppression_path, today, dry_run=False):
 
 
 def apply_replied(results, suppression_path, today, own_addresses=(), dry_run=False):
-    """Any human reply (interested or not) ends the follow-ups: add the sender, and the address we
-    originally emailed in that thread (`thread_to`), to suppression.csv as 'replied'. Auto-replies,
-    our own addresses and soft bounces never count. Separate from apply_results on purpose."""
+    """Any human reply (interested or not) goes on the do-not-email list: add the sender, and the
+    address we originally emailed in that thread (`thread_to`), to suppression.csv as 'replied'.
+    Auto-replies, our own addresses and soft bounces never count. Separate from apply_results
+    on purpose. Hard bounces and opt-outs are handled by apply_results."""
     own = {C.norm_email(a) for a in own_addresses} | {C.BUSINESS_EMAIL}
     added = 0
     for r in results:
@@ -159,7 +160,7 @@ def apply_replied(results, suppression_path, today, own_addresses=(), dry_run=Fa
                 continue
             if dry_run:
                 added += 1
-            elif C.add_suppression(suppression_path, e, "replied (follow-ups stopped)", today):
+            elif C.add_suppression(suppression_path, e, "replied (will not email again)", today):
                 added += 1
     return added
 

@@ -18,9 +18,9 @@ The box files leads.csv / queue.json / suppression.csv stay the source of truth 
                                    purge_internal|simulate> [--arg k=v ...]
         queue a command for the worker (runs within ~5 min); see results with `pull` / `show-cmd`.
   python3 deploy/box_relay.py mark-replied EMAIL... [--note TEXT]
-        a lead answered (read in the Gmail inbox): suppress + stop follow-ups in box files AND on the worker.
+        a lead answered (read in the Gmail inbox): suppress them permanently in box files AND on the worker.
   python3 deploy/box_relay.py capacity [--date YYYY-MM-DD]
-        today's new-lead slots = inbox caps (ramp) - follow-ups due - already sent/submitted.
+        today's new-lead slots = inbox caps (ramp) minus already sent/submitted (caps go 100% to new leads).
   python3 deploy/box_relay.py purge-internal      drop our own test addresses from queue.json
   python3 deploy/box_relay.py show-cmd <ID>
 """
@@ -184,18 +184,18 @@ class Box:
 
     # ------------------------------------------------------------------ #
     def mark_replied(self, emails, note=""):
-        """Someone answered (read in the Gmail inbox): stop their follow-ups everywhere and keep the reply visible.
+        """Someone answered (read in the Gmail inbox): never email them again, and keep the reply visible.
         Box: suppression.csv + queue.json (replied) + leads.csv response_status. Worker: relay command."""
         emails = [C.norm_email(e) for e in emails if "@" in e]
         today = datetime.now().date().isoformat()
         for e in emails:
-            C.add_suppression(self.supp, e, "replied (follow-ups stopped)", today)
+            C.add_suppression(self.supp, e, "replied (will not email again)", today)
         q = C.load_json(self.queue, [])
         n = 0
         for it in q:
             if C.norm_email(it.get("to")) in emails and not it.get("replied"):
                 it["replied"] = True
-                it.setdefault("followups_stopped", "replied")
+                it.setdefault("followups_stopped", "replied (will not email again)")
                 n += 1
         if n:
             self._backup(self.queue)
@@ -229,7 +229,8 @@ class Box:
         return len(q) - len(keep)
 
     def capacity(self, today=None, cfg_path=None):
-        """New-lead slots for `today`: sum of inbox caps (ramp) minus the follow-ups due today. Pure read."""
+        """New-lead slots for `today`: sum of inbox caps (ramp) minus sends already made today.
+        Follow-ups were removed; caps go 100% to new leads. Pure read."""
         cfg = C.load_json(cfg_path or os.path.join(HERE, "config.render.json"), {})
         today = today or datetime.now().date()
         ramp = cfg.get("ramp", {"start": 5, "step": 3, "every_days": 3, "max": 30})
@@ -243,10 +244,7 @@ class Box:
             caps[ib["address"]] = 0 if today < start else C.ramp_cap(start, today, r)
         total_cap = min(sum(caps.values()), int(cfg.get("daily_total_cap", 270)))
         inboxes = set(caps)
-        steps = (cfg.get("followups") or {}).get("steps") or [{"after_business_days": 3}, {"after_business_days": 7}]
-        enabled = bool((cfg.get("followups") or {}).get("enabled", False))
-        min_gap = int((cfg.get("followups") or {}).get("min_gap_business_days", 2))
-        due = sent_today = pending = 0
+        sent_today = pending = 0
         q = C.load_json(self.queue, [])
         for it in q:
             st = it.get("status")
@@ -257,23 +255,9 @@ class Box:
             d0 = datetime.fromisoformat(it["sent_at"]).date()
             if d0 == today:
                 sent_today += 1
-            for f in it.get("followups") or []:
-                if (f.get("sent_at") or "")[:10] == today.isoformat():
-                    sent_today += 1
-            if not enabled or it.get("replied") or it.get("followups_stopped"):
-                continue
-            fus = it.get("followups") or []
-            step = len(fus) + 1
-            if step > len(steps):
-                continue
-            if C.business_days_between(d0, today) < int(steps[step - 1].get("after_business_days", 3)):
-                continue
-            if fus and C.business_days_between(datetime.fromisoformat(fus[-1]["sent_at"]).date(), today) < min_gap:
-                continue
-            due += 1
-        slots = max(0, total_cap - due - sent_today)
+        slots = max(0, total_cap - sent_today)
         res = {"date": today.isoformat(), "inbox_caps": sorted(set(caps.values())), "total_cap": total_cap,
-               "followups_due_not_yet_sent": due, "sent_today_by_new_sender": sent_today,
+               "followups_due_not_yet_sent": 0, "sent_today_by_new_sender": sent_today,
                "already_submitted_waiting": pending, "new_lead_slots_left_today": slots,
                "find_this_many_new_leads": max(0, slots - pending)}
         self.out("capacity: %s" % json.dumps(res))

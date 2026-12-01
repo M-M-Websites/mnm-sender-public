@@ -3,7 +3,6 @@
 Standard library only. Nothing here sends or contacts anyone.
 
     lint_first(subject, body)      -> (errors, warnings)   first email, body WITHOUT footer/signature
-    lint_followup(subject, body, step) -> (errors, warnings)
     lint_rendered(text)            -> errors  (final text incl. signature/footer: only our domain allowed)
 
 Errors reject a draft (send.py enqueue + the pre-send check). Warnings are advice
@@ -15,7 +14,6 @@ OUR_DOMAIN = "mnmwebsitesforyou.com"
 
 MAX_WORDS_FIRST = 90        # Michael: "under ~90 words" (tips 28, 31)
 MIN_WORDS_FIRST = 25
-MAX_WORDS_FOLLOWUP = 45     # tip 66 (one or two lines); breakup < 60 (tip 69)
 MAX_SUBJECT_WORDS = 4       # tip 1
 MIN_SUBJECT_WORDS = 2
 
@@ -206,35 +204,6 @@ def lint_first(subject, body, business=""):
     long_words = [w for w in words(b) if len(w) >= 13]
     if long_words:
         warns.append("long words: %s" % ", ".join(sorted(set(long_words))[:5]))
-    return errs, warns
-
-
-def lint_followup(subject, body, step=1):
-    errs, warns = [], []
-    b = (body or "").strip()
-    n = word_count(b)
-    if n > MAX_WORDS_FOLLOWUP:
-        errs.append("follow-up is %d words (max %d)" % (n, MAX_WORDS_FOLLOWUP))
-    if n < 4:
-        errs.append("follow-up too short")
-    if not (subject or "").lower().startswith("re: "):
-        errs.append("follow-up subject must be 'Re: <original subject>' (same thread)")
-    if DASH_RX.search(b):
-        errs.append("em/en dash in body")
-    for h in _banned_hits(b):
-        errs.append("banned word/phrase: %s" % h)
-    for ph in PLACEHOLDER_RX.findall(b):
-        errs.append("leftover placeholder: %s" % ph)
-    for l in _links(b):
-        errs.append("link/domain in body: %s" % l)
-    if GREETING_RX.match(b.splitlines()[0] if b.splitlines() else ""):
-        errs.append("follow-up must not open with a greeting")
-    if "!" in b:
-        errs.append("exclamation mark in body")
-    if b.count("?") > 1:
-        errs.append("more than one question")
-    if re.search(r"not interested\?|no thanks|unsubscribe", b, re.I):
-        errs.append("body contains the opt-out footer (send.py adds it)")
     return errs, warns
 
 

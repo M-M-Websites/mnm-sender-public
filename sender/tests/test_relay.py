@@ -316,17 +316,23 @@ class BoxFollowupTests(unittest.TestCase):
         self.assertEqual(q[0]["followups"][0]["step"], 1)
         self.assertEqual(q[0]["followups_stopped"], "replied")
 
-    def test_capacity_counts_due_followups(self):
+    def test_capacity_ignores_followups_and_gives_caps_to_new_leads(self):
         from datetime import date
         cfg = os.path.join(DEPLOY, "config.render.json")
-        # business days 12/01 -> 12/04 = 3: follow-up 1 due; 45 caps on day 0, ramps after 3 business days
+        # A sent thread on 12/01 would have been "due" on 12/04; follow-ups are gone, so due is always 0
+        # and that slot stays available for a new lead. 12/04 is 3 business days after start: 9 * 8 = 72.
         res = self.box.capacity(date(2026, 12, 4), cfg)
-        self.assertEqual(res["followups_due_not_yet_sent"], 1)
-        self.assertEqual(res["total_cap"], 72)  # 9 inboxes * (5 + 3)
-        self.assertEqual(res["new_lead_slots_left_today"], 71)
+        self.assertEqual(res["followups_due_not_yet_sent"], 0)
+        self.assertEqual(res["total_cap"], 72)
+        self.assertEqual(res["sent_today_by_new_sender"], 0)
+        self.assertEqual(res["new_lead_slots_left_today"], 72)
         self.assertEqual(res["already_submitted_waiting"], 1)
-        self.assertEqual(res["find_this_many_new_leads"], 70)
-        self.assertEqual(self.box.capacity(date(2026, 12, 1), cfg)["followups_due_not_yet_sent"], 0)
+        self.assertEqual(res["find_this_many_new_leads"], 71)
+        day0 = self.box.capacity(date(2026, 12, 1), cfg)
+        self.assertEqual(day0["followups_due_not_yet_sent"], 0)
+        self.assertEqual(day0["total_cap"], 45)
+        self.assertEqual(day0["sent_today_by_new_sender"], 1)  # the 12/01 send in the fixture
+        self.assertEqual(day0["new_lead_slots_left_today"], 44)
 
     def test_rejection_from_another_draft_never_touches_a_submitted_row(self):
         self.box.submit([draft(1)], "d-new")

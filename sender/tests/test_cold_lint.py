@@ -107,17 +107,7 @@ class SubjectRules(unittest.TestCase):
             self.assertTrue(L.lint_subject(s), s)
 
 
-class FollowupAndRendered(unittest.TestCase):
-    def test_texts_pass(self):
-        for step, t in T.FOLLOWUP_TEXTS.items():
-            self.assertEqual(L.lint_followup("Re: acme handyman site", t, step)[0], [], t)
-
-    def test_followup_rules(self):
-        self.assertTrue(L.lint_followup("acme handyman site", "Happy to text you the link.", 1)[0])   # not a Re:
-        for bad in ("Just checking in on this.", "Bumping this up.", "Hey there, still interested?",
-                    "Happy to help \u2014 text me.", "See https://x.com", "Following up on my note."):
-            self.assertTrue(L.lint_followup("Re: x site", bad, 1)[0], bad)
-
+class Rendered(unittest.TestCase):
     def test_rendered_allows_only_plain_domain_once(self):
         ok = "text\n\nMichael Abate\nM&M Websites, Union City, GA\nmnmwebsitesforyou.com\n\n3379 Aztec Rd"
         self.assertEqual(L.lint_rendered(ok), [])

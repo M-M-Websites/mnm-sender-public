@@ -25,11 +25,6 @@ PERSONAS = {
                 "town": "Georgia"},
 }
 
-FOLLOWUP_TEXTS = {
-    1: "Happy to text you the link instead if that's easier. I can also call and walk you through it in about 10 minutes.",
-    2: "I'll stop emailing about this. It's ready whenever you want to see it, just reply \"link\".",
-}
-
 SUFFIX_WORDS = {"llc", "inc", "co", "corp", "ltd", "company", "service", "services", "the"}
 CONNECTORS = {"and", "of", "the", "&"}
 
@@ -160,6 +155,7 @@ def build_drafts(rows, status="queued", limit=None, batch_date=None):
             skipped.append((r.get("business_name"), str(e)))
             continue
         d.update(to=r["email"].strip(), business=r["business_name"].strip(), state=(r.get("state") or "").strip(),
+                 city=(r.get("city") or "").strip(), phone=(r.get("phone") or "").strip(),
                  batch_date=batch_date or "")
         drafts.append(d)
         if limit and len(drafts) >= limit:

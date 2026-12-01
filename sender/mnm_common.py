@@ -72,6 +72,19 @@ def norm_business(name):
     return " ".join(words)
 
 
+def norm_city(name):
+    s = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+    return s
+
+
+def norm_phone(p):
+    """Digits only; drop a leading US '1'. Returns '' if fewer than 10 digits."""
+    digits = re.sub(r"\D", "", p or "")
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits if len(digits) >= 10 else ""
+
+
 # --------------------------------------------------------------------------- #
 # Files
 # --------------------------------------------------------------------------- #
@@ -143,38 +156,74 @@ def add_suppression(path, email, reason, date):
 
 
 class History:
-    """Everyone already contacted: legacy leads.csv + queue.json + the new send log.
-    Used to guarantee one email per business and no follow-ups."""
+    """Everyone already contacted, ever: leads.csv + box queue.json + worker queue-v2
+    + the live send log. Used at enqueue AND again right before every send, so a person
+    gets one cold email and never a second, from any inbox, on any date.
 
-    def __init__(self, leads_csv, legacy_queue_json, send_log_csv):
-        self.emails, self.businesses = set(), set()
+    Identity (any one match is enough):
+      * normalised email (case and whitespace)
+      * normalised phone, when that data exists
+      * normalised business name, and business name + city when a city exists
+    Successful sends populate all of those. Hard bounces / SMTP refusals populate the
+    email only (the address is also written to suppression.csv).
+    """
+
+    def __init__(self, leads_csv, legacy_queue_json, send_log_csv, queue_json=None):
+        self.emails, self.businesses, self.phones, self.biz_cities = set(), set(), set(), set()
         for r in read_csv(leads_csv):
-            if (r.get("email_status") or "").strip().lower() == "sent":
-                self._add(r.get("email"), r.get("business_name"))
-        for q in load_json(legacy_queue_json, []):
-            if (q.get("status") or "").lower() == "sent":
-                self._add(q.get("to"), q.get("business"))
+            st = (r.get("email_status") or "").strip().lower()
+            if st == "sent":
+                self._add(r.get("email"), r.get("business_name"), r.get("city"), r.get("phone"))
+            elif st == "bounced":
+                self._add(r.get("email"), "", "", "")
+        seen_queues = []
+        for path in (legacy_queue_json, queue_json):
+            if not path or path in seen_queues:
+                continue
+            seen_queues.append(path)
+            for q in load_json(path, []):
+                st = (q.get("status") or "").lower()
+                if st == "sent":
+                    self._add(q.get("to"), q.get("business"), q.get("city"), q.get("phone"))
+                elif st == "bounced":
+                    self._add(q.get("to"), "", "", "")
         for r in read_csv(send_log_csv):
-            if r.get("result") == "sent" and r.get("mode") == "live":
+            if r.get("mode") != "live":
+                continue
+            if r.get("result") == "sent":
                 self._add(r.get("to"), r.get("business"))
+            elif r.get("result") == "refused":
+                self._add(r.get("to"), "")
 
-    def _add(self, email, business):
+    def _add(self, email, business, city=None, phone=None):
         if email:
             self.emails.add(norm_email(email))
-        if business:
-            nb = norm_business(business)
-            if nb:
-                self.businesses.add(nb)
+        nb = norm_business(business) if business else ""
+        if nb:
+            self.businesses.add(nb)
+            nc = norm_city(city)
+            if nc:
+                self.biz_cities.add((nb, nc))
+        np = norm_phone(phone) if phone else ""
+        if np:
+            self.phones.add(np)
 
-    def contacted(self, email, business):
+    def contacted(self, email, business, city=None, phone=None):
         if norm_email(email) in self.emails:
             return "email already contacted"
-        if business and norm_business(business) in self.businesses:
+        np = norm_phone(phone)
+        if np and np in self.phones:
+            return "phone already contacted"
+        nb = norm_business(business) if business else ""
+        if nb and nb in self.businesses:
+            return "business already contacted"
+        nc = norm_city(city)
+        if nb and nc and (nb, nc) in self.biz_cities:
             return "business already contacted"
         return None
 
-    def mark(self, email, business):
-        self._add(email, business)
+    def mark(self, email, business, city=None, phone=None):
+        self._add(email, business, city, phone)
 
 
 # --------------------------------------------------------------------------- #

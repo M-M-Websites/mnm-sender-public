@@ -85,15 +85,15 @@ def _emails_arg(v):
 
 
 def mark_replied(queue_path, supp_path, emails, today):
-    """A human replied: suppress the address and stop its follow-ups. Returns (suppressed_new, queue_items_flagged)."""
+    """A human replied: suppress the address permanently (never email again). Returns (suppressed_new, queue_items_flagged)."""
     emails = set(emails)
-    added = sum(1 for e in sorted(emails) if C.add_suppression(supp_path, e, "replied (follow-ups stopped)", today))
+    added = sum(1 for e in sorted(emails) if C.add_suppression(supp_path, e, "replied (will not email again)", today))
     q = C.load_json(queue_path, [])
     n = 0
     for it in q:
         if C.norm_email(it.get("to")) in emails and not it.get("replied"):
             it["replied"] = True
-            it.setdefault("followups_stopped", "replied")
+            it.setdefault("followups_stopped", "replied (will not email again)")
             n += 1
     if n:
         C.save_json_atomic(queue_path, q)
@@ -260,8 +260,6 @@ class WorkerSync:
                 args.append("--bounce")
             if c.get("only"):
                 args += ["--only", str(c["only"])]
-            if c.get("followup"):
-                args.append("--followup")
         rc, out = self.run_child(args)
         return {"cmd": cmd, "rc": rc, "output": out[-6000:]}
 

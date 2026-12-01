@@ -276,5 +276,77 @@ class Enqueue(unittest.TestCase):
             sb.cleanup()
 
 
+
+class AllTimeDedupeAndBounces(unittest.TestCase):
+    """Send-time enforcement (not only enqueue) plus permanent bounce suppression."""
+
+    def tearDown(self):
+        if getattr(self, "sb", None):
+            self.sb.cleanup()
+
+    def test_send_log_and_casefold_email_block_at_send_time(self):
+        # Already sitting in the queue (as if enqueue had been skipped); the live send log
+        # has a prior send to the same address in a different case, from another inbox.
+        self.sb = Sandbox(n_inboxes=1, live_enabled=True, queue=[item(1, to="Owner@Biz.com")])
+        from helpers import _dump
+        logp = self.sb.path("sender", "send-log.csv")
+        with open(logp, "w", newline="") as fh:
+            import csv
+            w = csv.DictWriter(fh, fieldnames=S.LOG_FIELDS)
+            w.writeheader()
+            w.writerow({k: "" for k in S.LOG_FIELDS})
+            w.writerow({"timestamp": "2026-11-02T10:00:00-05:00", "mode": "live",
+                        "inbox": "u0@spare0.com", "to": "owner@biz.com", "business": "Some Other Name",
+                        "state": "GA", "subject": "old site", "message_id": "<old@x>",
+                        "result": "sent", "detail": ""})
+        t = FakeTransport()
+        n = make(self.sb, mode="live", transport=t).run(idle_exit_after=timedelta(hours=1))
+        self.assertEqual((n, t.sent), (0, []))
+        self.assertEqual(self.sb.queue()[0]["status"], "skipped")
+        self.assertIn("email already contacted", self.sb.queue()[0]["skip_reason"])
+
+    def test_same_phone_blocks_a_different_email_at_send_time(self):
+        self.sb = Sandbox(
+            n_inboxes=1, live_enabled=True,
+            queue=[dict(item(1, to="new@other.com", business="Brand New Co"), phone="214-555-0100", city="Dallas")],
+            leads=[{"business_name": "Ace Plumbing LLC", "email": "ace@one.com", "state": "TX",
+                    "email_status": "sent", "city": "Dallas", "phone": "(214) 555-0100"}],
+        )
+        t = FakeTransport()
+        n = make(self.sb, mode="live", transport=t).run(idle_exit_after=timedelta(hours=1))
+        self.assertEqual((n, t.sent), (0, []))
+        self.assertIn("phone already contacted", self.sb.queue()[0]["skip_reason"])
+
+    def test_hard_bounce_is_permanent_and_soft_refusal_is_not(self):
+        self.sb = Sandbox(n_inboxes=1, live_enabled=True,
+                          queue=[item(1, to="gone@a.com"), item(2, to="ok@a.com")])
+        t = FakeTransport(fail={"gone@a.com": smtplib.SMTPRecipientsRefused({"gone@a.com": (550, b"no such user")})})
+        make(self.sb, mode="live", transport=t).run(idle_exit_after=timedelta(hours=12))
+        q = {x["to"]: x for x in self.sb.queue()}
+        self.assertEqual(q["gone@a.com"]["status"], "bounced")
+        self.assertEqual(q["ok@a.com"]["status"], "sent")
+        emails = [r["email"] for r in self.sb.suppression()]
+        self.assertIn("gone@a.com", emails)
+        # A 4xx refusal is not a permanent bounce: the item stays queued and is not suppressed.
+        sb2 = Sandbox(n_inboxes=1, live_enabled=True, queue=[item(3, to="temp@a.com")])
+        try:
+            s = make(sb2, mode="live", transport=FakeTransport(
+                fail={"temp@a.com": smtplib.SMTPRecipientsRefused({"temp@a.com": (450, b"mailbox busy")})}))
+            self.assertFalse(s.send_one(0, s.queue[0], s.cfg.inboxes[0]))
+            self.assertEqual(sb2.queue()[0]["status"], "queued")
+            self.assertNotIn("temp@a.com", [r["email"] for r in sb2.suppression()])
+        finally:
+            sb2.cleanup()
+        # Re-queue the bounced address: must be blocked, never mailed again.
+        from helpers import _dump
+        qlist = self.sb.queue()
+        qlist.append(dict(item(9, to="gone@a.com", business="Fresh Name"), status="queued"))
+        _dump(qlist, self.sb.path("sender", "queue-v2.json"))
+        t2 = FakeTransport()
+        n = make(self.sb, mode="live", transport=t2).run(idle_exit_after=timedelta(hours=1))
+        self.assertEqual(n, 0)
+        self.assertTrue(any(x.get("status") == "skipped" and x["to"] == "gone@a.com" for x in self.sb.queue()))
+
+
 if __name__ == "__main__":
     unittest.main()

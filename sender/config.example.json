@@ -112,7 +112,6 @@
       "persona": "michael"
     }
   ],
-  "followup_footer": "\n\n{SENDER_NAME}\n\n{MAILING_ADDRESS}\nNot interested? Reply \"no thanks\" and I won't email you again.",
   "personas": {
     "michael": {
       "name": "Michael Abate",
@@ -126,17 +125,5 @@
       "partner": "Michael",
       "town": "Georgia"
     }
-  },
-  "followups": {
-    "enabled": true,
-    "steps": [
-      {
-        "after_business_days": 3
-      },
-      {
-        "after_business_days": 7
-      }
-    ],
-    "min_gap_business_days": 2
   }
 }

@@ -58,8 +58,10 @@ python3 deploy/box_relay.py show-cmd <c-YYYYMMDD-HHMMSS>
 
 The worker then sends on its own: weekdays 09:00-17:00 ET worker window, recipient-local
 09:00-16:30, ramp 5/inbox/day from 2026-12-01 (+3 every 3 business days, cap 30), gaps, suppression,
-one email per business ever (history = box leads.csv + queue.json + the worker send log). Replies
-are checked daily at 16:00 ET (or on `cmd check_replies`).
+one email per person/business ever (history = box leads.csv + queue.json + the worker send log;
+same email, same business, or same phone is blocked at send time). Replies
+are checked daily at 16:00 ET (or on `cmd check_replies`). Hard/permanent bounces, opt-outs and
+replies go onto `suppression.csv` (the do-not-email list) and are synced back to the box.
 
 ### Tests on the live system
 `python3 deploy/box_relay.py cmd smoke_test --arg to=mnmwebsitesforyou@gmail.com --arg tag=t1 [--arg bounce=true]`
@@ -71,32 +73,33 @@ that is not ours, never touches the queue, state or send log). After reply tests
 `python3 deploy/box_relay.py push-history` (the worker installs it on its next sync).
 `deploy/seed_disk.py` (tarball at /var/data/incoming/seed.tgz) still works as a manual fallback.
 
-## Cold-email rules + follow-ups (template v3, 2026-12-01)
+## Cold-email rules (template v3, 2026-12-01; follow-ups removed the same day)
 
 * Every draft must pass `sender/cold_lint.py` (subject 2-4 words lowercase; body max 90 words; one named sender in
   first person with `{PARTNER}`; no links/LinkedIn/em dashes/price/"free"/"preview"/AI phrases; one question; easy out).
   `box_relay.py submit` fails early on violations; the worker re-checks at `send.py enqueue` and right before every send.
   Build compliant drafts with `python3 sender/cold_template.py leads.csv --status queued --out drafts/x.json`.
-* The signature + opt-out footer are added per inbox by `send.py` (config `footer` / `followup_footer`, personas in
+* The signature + opt-out footer are added per inbox by `send.py` (config `footer`, personas in
   config `personas`): `michael@` and `team@` sign as Michael Abate, `winston@` as Winston Moore.
-* Two follow-ups, same inbox + same thread (`Re: <subject>`, In-Reply-To/References), 3 and 7 business days after the first
-  email (config `followups`). They stop on any reply, opt-out or bounce: all of those land in `suppression.csv`
-  (`check_replies.py` for mail in the sending inboxes; `send.py mark-replied EMAIL` for replies that arrive in the Gmail
-  Reply-To inbox). **The box routine must run `mark-replied` for every human reply it reads in the Gmail inbox, then
+* No follow-ups. Each person gets one cold email, ever, from any inbox. The same address (case and spaces ignored),
+  the same business name, or the same phone (when we have it) is blocked at enqueue and again right before send,
+  against leads.csv, both queues and the live send log. Hard/permanent bounces, opt-outs and replies land in
+  `suppression.csv` (`check_replies.py` for mail in the sending inboxes; `send.py mark-replied EMAIL` for replies
+  that arrive in the Gmail Reply-To inbox) and are never mailed again. Soft bounces are reported only.
+  **The box routine must run `mark-replied` for every human reply it reads in the Gmail inbox, then
   `box_relay.py push-history`**, otherwise the worker cannot know about those replies.
 
-## Follow-ups through the relay (v3) and the routine's commands
+## Replies, bounces and the routine's commands
 
-* Follow-ups only exist on the worker (`queue-v2.json` on the disk): same inbox, same thread, +3 and +7 business days.
-  `box_relay.py pull` copies `followups`, `followups_stopped` and `replied` back into the box `queue.json`.
 * **Replies read in the Gmail Reply-To inbox must be reported** with `python3 deploy/box_relay.py mark-replied EMAIL...`
-  (box suppression + queue + leads.csv, push-history, and a `mark_replied` command so the worker flags the thread
+  (box suppression + queue + leads.csv, push-history, and a `mark_replied` command so the worker flags the address
   at once). Opt-out/bounce/reply mail that lands in the 9 sending inboxes is handled by the worker's `check_replies`.
+  `box_relay.py pull` unions the worker's `suppression.csv` back into the box file and copies send status into `queue.json`.
 * `cmd simulate --arg start=YYYY-MM-DD` runs `send.py run --simulate` (dry-run only) on the worker's real queue to
-  show which follow-ups would go out on a future day. `cmd purge_internal` removes our own test rows from the
+  show which first emails would go out on a future day. `cmd purge_internal` removes our own test rows from the
   worker queue; `box_relay.py purge-internal` does the same for the box `queue.json`.
 * `python3 deploy/box_relay.py capacity` prints today's new-lead slots: sum of inbox caps (5 per inbox from
-  2026-12-01, +3 every 3 business days, max 30, total cap 270) minus follow-ups due and sends already made.
+  2026-12-01, +3 every 3 business days, max 30, total cap 270) minus sends already made. Caps go 100% to new leads.
 
 ## Routine runbook (live since 2026-12-01; exact commands)
 
@@ -104,16 +107,16 @@ Run from `/workspace/mnm-outreach` on the box. Never print `secrets-backup/*`. N
 
 ```bash
 cd /workspace/mnm-outreach
-# 1. what the worker did since last time (sent / bounced / skipped, follow-ups, opt-outs) -> queue.json, leads.csv, suppression.csv
+# 1. what the worker did since last time (sent / bounced / skipped, opt-outs) -> queue.json, leads.csv, suppression.csv
 python3 deploy/box_relay.py pull
 # 2. read replies in mnmwebsitesforyou@gmail.com (Gmail connector user-Gmail--mnm, read-only: search_emails
 #    "in:inbox newer_than:2d -from:mailer-daemon", read_email). For EVERY human reply, interested or "no thanks":
 python3 deploy/box_relay.py mark-replied owner@theirbusiness.com --note "interested, asked for a time"
-#    (suppresses the address, stops its 2 follow-ups on the box AND on the worker, sets leads.csv response_status).
+#    (suppresses the address permanently on the box AND on the worker, sets leads.csv response_status).
 #    Never reply/archive/delete from the routine; interested replies go to Michael.
-# 3. how many NEW leads to find today (inbox caps from the ramp minus follow-ups due minus already sent/submitted)
+# 3. how many NEW leads to find today (inbox caps from the ramp minus already sent/submitted; caps go 100% to new leads)
 python3 deploy/box_relay.py capacity
-#    -> "find_this_many_new_leads": N   (leave 2-3 spare so follow-ups are never starved)
+#    -> "find_this_many_new_leads": N
 # 4. find N leads (existing lead-search process), append to leads.csv with email_status=queued (verified owner
 #    first name only; website_status true; email verified), then build compliant drafts:
 python3 sender/cold_template.py leads.csv --status queued --limit N --batch-date $(date +%F) --out drafts/batch-$(date +%F-%H%M).json
@@ -127,10 +130,15 @@ python3 deploy/box_relay.py pull && python3 deploy/box_relay.py show-cmd <c-id p
 ```
 
 Daily capacity: each of the 9 inboxes may send 5/day on 2026-12-01..12-03, then +3 every 3 business days
-(8, 11, 14, ... max 30; total cap 270/day). Follow-ups (+3 and +7 business days, same inbox) use the same caps and
-go first, so new-lead slots = total cap - follow-ups due. With no follow-ups yet that is 45 new leads/day through
-2026-12-03; from 2026-12-04 the 12-01 cohort's follow-ups start taking slots, and in steady state about one third
-of each day's cap goes to new leads (cap 72 -> ~24 new + 24 follow-up 1 + 24 follow-up 2). `box_relay.py capacity` does the exact arithmetic
-for any day (`--date YYYY-MM-DD`).
+(8, 11, 14, ... max 30; total cap 270/day). There are no follow-ups, so every slot is a new lead.
+That is 45 new leads/day through 2026-12-03, then 72, 99, ... up to 270. `box_relay.py capacity` does the exact
+arithmetic for any day (`--date YYYY-MM-DD`).
 Drafts you submit are sent by the worker on its own the same day, in recipients' business hours (9:00-16:30 local),
 weekdays, worker window 9:00-17:00 ET; whatever is left waits for the next business day.
+
+## One-off after-hours override and per-draft inbox (2026-12-01)
+
+Drafts may carry `"from": "<one of our 9 inbox addresses>"` (pins the sending inbox; unknown address = rejected) and,
+for a single hand-approved batch, `"send_now": true` + `"send_now_until": "<ISO time with offset>"`. That bypasses ONLY
+the weekday/hours window (worker window and recipient 9:00-16:30) until the expiry; suppression, dedupe, lint, verifier,
+inbox caps and gaps still apply. The worker wakes outside its window only while such an unexpired queued draft exists.
