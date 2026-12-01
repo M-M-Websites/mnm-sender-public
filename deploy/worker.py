@@ -81,6 +81,18 @@ def in_send_window(now_et, cfg):
     return is_workday(now_et, cfg.get("skip_dates")) and _hhmm(w[0]) <= now_et.time() < _hhmm(w[1])
 
 
+def send_now_pending(cfg, now_utc=None):
+    """True when the worker queue holds a draft with an unexpired one-off "send_now" override
+    (see mnm_common.send_now_active). It opens the send loop outside the 09:00-17:00 ET window for
+    those drafts only; send.py still enforces suppression, dedupe, lint and the daily caps."""
+    sys.path.insert(0, SENDER)
+    import mnm_common  # noqa: E402
+    now_utc = now_utc or datetime.now(ZoneInfo("UTC"))
+    q = load_json(((cfg.get("paths") or {}).get("queue_json")) or "", [])
+    return any(isinstance(i, dict) and i.get("status") == "queued" and mnm_common.send_now_active(i, now_utc)
+               for i in q)
+
+
 def replies_due(now_et, cfg, wstate):
     rt = (cfg.get("worker") or {}).get("replies_et") or DEFAULT_REPLIES
     today = now_et.date().isoformat()
@@ -193,7 +205,7 @@ def main():
 
         have_history = all(os.path.exists(os.path.join(data_dir, f)) for f in HISTORY_FILES)
 
-        if in_send_window(now, cfg):
+        if in_send_window(now, cfg) or (mode == "live" and send_now_pending(cfg)):
             if mode == "live":
                 if not have_history:
                     log("live mode but disk is not seeded (leads.csv / queue.json missing); not sending")
@@ -219,7 +231,7 @@ def main():
                 wstate[k] = wstate.get(k, 0) + 1
             save_json(state_path, wstate)
 
-        sleep_interruptible(300 if (mode == "live" and in_send_window(datetime.now(ET), cfg)) else 60)
+        sleep_interruptible(300 if (mode == "live" and in_send_window(datetime.now(ET), cfg)) else 60)  # send_now drafts: next loop is <=60s
     log("worker stopped")
 
 

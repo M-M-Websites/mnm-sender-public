@@ -207,6 +207,21 @@ def in_business_hours(now_utc, state, start="09:00", end="16:30", skip_dates=())
     return True
 
 
+def send_now_active(item, now_utc):
+    """One-off override (Michael, 2026-12-01): a queued draft with "send_now": true AND a future
+    "send_now_until" (ISO timestamp with offset) may go out outside the business-hours window.
+    It bypasses ONLY the hours/weekday window. Suppression, dedupe, lint, verifier and daily caps still apply."""
+    if item.get("send_now") is not True:
+        return False
+    try:
+        until = datetime.fromisoformat(str(item.get("send_now_until") or ""))
+    except ValueError:
+        return False
+    if until.tzinfo is None:
+        return False
+    return now_utc < until
+
+
 def business_days_between(d0, d1):
     """Weekdays from d0 (inclusive) to d1 (exclusive)."""
     if d1 <= d0:

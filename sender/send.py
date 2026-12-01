@@ -24,6 +24,9 @@ Drafts are linted (cold_lint.py) at enqueue and again right before sending.
 Draft format (JSON list), same keys as ../queue.json:
   {"to", "subject", "body", "business", "state", "batch_date"}
 The body must NOT contain the footer; send.py appends the opt-out line + mailing address.
+Optional keys: "from" (pin one of our inbox addresses) and, for a one-off after-hours batch,
+"send_now": true + "send_now_until": "<ISO timestamp with offset>" (bypasses ONLY the hours/weekday
+window until that time; suppression, dedupe, lint, verifier and daily caps still apply).
 
 Files (all inside sender/ unless config says otherwise):
   config.json        real config (gitignored).  config.example.json is the template.
@@ -166,6 +169,11 @@ def content_problems(item, cfg):
     for k in ("to", "subject", "body", "business", "state"):
         if not (item.get(k) or "").strip():
             probs.append("missing %s" % k)
+    fr = item.get("from")
+    if fr and fr.lower() not in {i["address"].lower() for i in cfg.inboxes}:
+        probs.append("'from' is not one of our enabled inboxes")
+    if item.get("send_now") and not C.send_now_active(item, datetime.now(timezone.utc) - timedelta(days=3650)):
+        probs.append("send_now needs a valid timezone-aware send_now_until")
     return probs
 
 
@@ -308,11 +316,15 @@ class Sender:
     def total_sent_today(self):
         return self.state["days"].get(self._today().isoformat(), 0)
 
-    def pick_inbox(self):
+    def pick_inbox(self, only=None):
+        """Least-used inbox that is under its cap and not cooling down; `only` pins one address
+        (a draft's optional "from")."""
         now, today = self.clock.now(), self._today()
         best, earliest = None, None
         for ib in self.cfg.inboxes:
             a = ib["address"]
+            if only and a.lower() != only.lower():
+                continue
             if a in self.disabled:
                 continue
             st = self._inbox_state(a, today.isoformat())
@@ -481,7 +493,7 @@ class Sender:
                     self.set_status(i, "skipped", skip_reason="; ".join(why))
                     self.log("", self.queue[i], "", "skipped", "; ".join(why))
                     pending.remove(i)
-            ready = [i for i in pending if C.in_business_hours(
+            ready = [i for i in pending if C.send_now_active(self.queue[i], now) or C.in_business_hours(
                 now, self.queue[i].get("state"), self.cfg.hours["start"], self.cfg.hours["end"],
                 self.cfg.skip_dates)]
             # follow-ups go first: same inbox and thread as the first email, one-liners
@@ -518,7 +530,17 @@ class Sender:
                     break
                 self.clock.sleep(60)
                 continue
-            inbox, earliest = self.pick_inbox()
+            # first ready draft whose inbox is free (a draft's optional "from" pins its inbox)
+            inbox, earliest, i = None, None, (ready[0] if ready else None)
+            for j in ready:
+                ib_j, e_j = self.pick_inbox(only=self.queue[j].get("from"))
+                if e_j is not None and (earliest is None or e_j < earliest):
+                    earliest = e_j
+                if ib_j is not None:
+                    inbox, i = ib_j, j
+                    break
+            if not ready:
+                inbox, earliest = self.pick_inbox()
             g = self.state.get("global_next_at")
             if inbox is not None and g and datetime.fromisoformat(g) > now:
                 self.clock.sleep((datetime.fromisoformat(g) - now).total_seconds())
@@ -535,7 +557,6 @@ class Sender:
                 self.clock.sleep(min(max(wait, 1), 300))
                 continue
             idle_since = None
-            i = ready[0]
             item = self.queue[i]
             ok = self.send_one(i, item, inbox)
             if ok:
