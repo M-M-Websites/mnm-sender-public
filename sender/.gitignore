@@ -1,0 +1,13 @@
+config.json
+secrets.env
+*.env
+!secrets.env.example
+state.json
+state.dryrun.json
+queue-v2.json
+send-log.csv
+replies-state.json
+replies-report*.md
+__pycache__/
+*.tmp
+.send.lock

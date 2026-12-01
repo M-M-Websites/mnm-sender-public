@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Reply / bounce / opt-out checker for the sending inboxes (IMAP, read-only on the mailbox).
+
+    python3 check_replies.py               # check the last 7 days, update suppression.csv
+    python3 check_replies.py --days 2
+    python3 check_replies.py --dry-run     # classify + report only, write nothing
+    python3 check_replies.py --eml a.eml   # classify local .eml files (no IMAP), for testing
+
+What it does
+  * Logs in to every enabled inbox in config.json over IMAPS (imap_host/imap_port from config.json; default imap.gmail.com:993)
+    with the same app password send.py uses, and fetches with BODY.PEEK so nothing
+    is marked read, moved or deleted.
+  * Hard bounces (DSN status 5.x.x) and opt-outs -> appended to ../suppression.csv
+    (email,reason,date), de-duplicated. Soft bounces (4.x.x) are only reported.
+  * Interested replies and other human replies are listed in replies-report.md for
+    Michael. No reply is ever sent.
+  * Message-IDs already processed are remembered in replies-state.json.
+Most human replies go to mnmwebsitesforyou@gmail.com (Reply-To), which the existing
+3 PM CT routine already reads; this checker covers what lands in the sending inboxes
+(bounces, List-Unsubscribe mails, people who reply to the From address).
+"""
+import argparse
+import email
+import imaplib
+import os
+import re
+import sys
+from datetime import datetime, timedelta
+from email import policy
+from email.utils import parseaddr
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mnm_common as C  # noqa: E402
+from send import Config, get_secret, load_secrets  # noqa: E402
+
+OPT_OUT_RE = re.compile(
+    r"\b(unsubscribe|remove me|take me off|opt[ -]?out|stop emailing|stop e-mailing|do not (?:email|contact)|"
+    r"don'?t (?:email|contact)|not interested|no thanks|no thank you|leave me alone|spam)\b", re.I)
+INTERESTED_RE = re.compile(
+    r"\b(interested|sounds good|let'?s (?:do|talk|see|set)|i'?d like to see|would like to see|show me|send (?:it|me|the)|"
+    r"what time|when are you|set up a (?:call|zoom|time)|call me|give me a call|how much|what(?:'s| is) the (?:price|cost)|"
+    r"tell me more|yes|sure)\b", re.I)
+AUTO_RE = re.compile(r"(out of (the )?office|automatic reply|auto[- ]?reply|autoreply|away from|vacation)", re.I)
+STATUS_RE = re.compile(r"^Status:\s*([245])\.(\d{1,3})\.(\d{1,3})", re.I | re.M)
+FINAL_RCPT_RE = re.compile(r"^(?:Final|Original)-Recipient:\s*(?:rfc822;)?\s*<?([^\s>]+@[^\s>]+)>?", re.I | re.M)
+ADDR_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _text(msg):
+    """Plain text of a message (prefers text/plain, falls back to stripped html)."""
+    parts = []
+    for part in msg.walk():
+        ct = part.get_content_type()
+        if ct in ("text/plain", "message/delivery-status", "text/rfc822-headers"):
+            try:
+                payload = part.get_payload(decode=True)
+                if payload is None:  # message/delivery-status is a list of header blocks
+                    payload = "\n".join(str(p) for p in part.get_payload()).encode()
+                parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="ignore"))
+            except Exception:
+                continue
+    if not parts:
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                h = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", errors="ignore")
+                parts.append(re.sub(r"<[^>]+>", " ", h))
+    return "\n".join(parts)
+
+
+def strip_quoted(body):
+    out = []
+    for line in body.splitlines():
+        if re.match(r"^\s*On .+wrote:\s*$", line) or line.strip().startswith("-----Original Message"):
+            break
+        if line.lstrip().startswith(">"):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def classify(msg, our_sent=None):
+    """Return dict(kind, email, detail). kind in:
+    hard_bounce, soft_bounce, opt_out, interested, auto_reply, reply, ignore"""
+    frm = parseaddr(msg.get("From", ""))[1].lower()
+    subj = msg.get("Subject", "") or ""
+    ctype = msg.get_content_type()
+    report_type = (msg.get_param("report-type") or "").lower()
+    is_dsn = (ctype == "multipart/report" and report_type == "delivery-status") or \
+        re.match(r"(mailer-daemon|postmaster)@", frm) or \
+        re.search(r"(delivery status notification|undeliver|returned mail|delivery has failed|mail delivery failed)", subj, re.I)
+    text = _text(msg)
+    if is_dsn:
+        rcpt = FINAL_RCPT_RE.search(text)
+        addr = rcpt.group(1).lower() if rcpt else ""
+        if not addr and our_sent:
+            for a in ADDR_RE.findall(text):
+                if a.lower() in our_sent:
+                    addr = a.lower()
+                    break
+        st = STATUS_RE.search(text)
+        if st:
+            code = "%s.%s.%s" % st.groups()
+            kind = "hard_bounce" if st.group(1) == "5" else "soft_bounce"
+        else:  # Gmail's human-readable bounces without a status line
+            perm = re.search(r"(address not found|does not exist|user unknown|no such user|"
+                             r"wasn'?t delivered|permanent(ly)? fail|mailbox unavailable)", text, re.I)
+            code, kind = ("unknown", "hard_bounce" if perm else "soft_bounce")
+        if not addr:
+            return {"kind": "ignore", "email": "", "detail": "bounce with no recipient found"}
+        return {"kind": kind, "email": addr, "detail": "DSN %s" % code}
+    if (msg.get("Auto-Submitted", "no").lower() != "no") or AUTO_RE.search(subj) or \
+            msg.get("X-Autoreply") or msg.get("X-Autorespond"):
+        return {"kind": "auto_reply", "email": frm, "detail": subj[:80]}
+    body = strip_quoted(text)
+    if subj.strip().lower() == "unsubscribe" or OPT_OUT_RE.search(subj + "\n" + body[:600]):
+        return {"kind": "opt_out", "email": frm, "detail": (body[:120] or subj).replace("\n", " ")}
+    if INTERESTED_RE.search(body[:800]):
+        return {"kind": "interested", "email": frm, "detail": body[:200].replace("\n", " ")}
+    return {"kind": "reply", "email": frm, "detail": body[:200].replace("\n", " ")}
+
+
+def apply_results(results, suppression_path, today, dry_run=False):
+    """Write hard bounces + opt-outs to suppression.csv. Returns count added."""
+    added = 0
+    for r in results:
+        if r["kind"] in ("hard_bounce", "opt_out") and r["email"]:
+            reason = "bounce (%s)" % r["detail"] if r["kind"] == "hard_bounce" else "opt-out reply"
+            if not dry_run and C.add_suppression(suppression_path, r["email"], reason, today):
+                added += 1
+            elif dry_run:
+                added += 1
+    return added
+
+
+def write_report(path, results, today):
+    groups = {}
+    for r in results:
+        groups.setdefault(r["kind"], []).append(r)
+    lines = ["# Sending-inbox check %s" % today, ""]
+    for kind, title in [("interested", "Interested - flag for Michael"), ("reply", "Other replies - review"),
+                        ("opt_out", "Opt-outs (added to suppression)"), ("hard_bounce", "Hard bounces (added to suppression)"),
+                        ("soft_bounce", "Soft bounces (not suppressed)"), ("auto_reply", "Auto-replies (ignored)")]:
+        rows = groups.get(kind, [])
+        lines.append("## %s: %d" % (title, len(rows)))
+        for r in rows:
+            lines.append("- %s - %s (inbox %s)" % (r["email"], r["detail"], r.get("inbox", "")))
+        lines.append("")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return "\n".join(lines)
+
+
+def fetch_inbox(inbox, secret, days, seen, imap_host="imap.gmail.com", imap_cls=imaplib.IMAP4_SSL, imap_port=993):
+    since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
+    msgs = []
+    M = imap_cls(imap_host, imap_port)
+    try:
+        M.login(inbox["address"], secret)
+        M.select("INBOX", readonly=True)
+        typ, data = M.search(None, "SINCE", since)
+        for num in (data[0].split() if data and data[0] else []):
+            typ, d = M.fetch(num, "(BODY.PEEK[])")
+            raw = next((x[1] for x in d if isinstance(x, tuple)), None)
+            if not raw:
+                continue
+            m = email.message_from_bytes(raw, policy=policy.default)
+            mid = m.get("Message-ID", "") or "%s:%s" % (inbox["address"], num.decode())
+            if mid in seen:
+                continue
+            msgs.append((mid, m))
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return msgs
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=os.path.join(C.SENDER_DIR, "config.json"))
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--eml", nargs="*", help="classify local .eml files instead of IMAP")
+    a = ap.parse_args(argv)
+    if a.eml is not None:
+        a.dry_run = True  # local test files never change suppression.csv
+    cfg = Config(a.config)
+    today = datetime.now().date().isoformat()
+    state_path = os.path.join(cfg.dir, "replies-state.json")
+    state = C.load_json(state_path, {"seen": []})
+    seen = set(state["seen"])
+    our_sent = {C.norm_email(r["to"]) for r in C.read_csv(cfg.send_log) if r.get("result") == "sent"}
+    results = []
+    if a.eml is not None:
+        for p in a.eml:
+            with open(p, "rb") as fh:
+                m = email.message_from_bytes(fh.read(), policy=policy.default)
+            r = classify(m, our_sent)
+            r["inbox"] = os.path.basename(p)
+            results.append(r)
+    else:
+        secrets = load_secrets(cfg.secrets)
+        for ib in cfg.inboxes:
+            sec = get_secret(ib, secrets)
+            if not sec:
+                print("skip %s: no credential" % ib["address"])
+                continue
+            try:
+                for mid, m in fetch_inbox(ib, sec, a.days, seen, imap_host=cfg.imap_host, imap_port=cfg.imap_port):
+                    r = classify(m, our_sent)
+                    r["inbox"] = ib["address"]
+                    results.append(r)
+                    seen.add(mid)
+            except Exception as e:
+                print("ERROR %s: %s" % (ib["address"], type(e).__name__))
+    n = apply_results(results, cfg.suppression, today, dry_run=a.dry_run)
+    report = write_report(os.path.join(cfg.dir, "replies-report%s.md" % (".dryrun" if a.dry_run else "")), results, today)
+    if not a.dry_run and a.eml is None:
+        state["seen"] = sorted(seen)
+        C.save_json_atomic(state_path, state)
+    print(report)
+    print("%s %d address(es) to suppression.csv" % ("would add" if a.dry_run else "added", n))
+
+
+if __name__ == "__main__":
+    main()

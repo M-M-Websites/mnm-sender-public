@@ -1,0 +1,126 @@
+{
+  "_comment": "Render worker config (committed; NO passwords). Copied to /var/data/config.json by deploy/worker.py. Passwords come from MNM_SMTP_PASSWORD_* env vars. live_enabled stays false until Michael OKs go-live.",
+  "live_enabled": false,
+  "mailing_address": "3379 Aztec Rd, Doraville, GA 30340",
+  "from_name": "Michael Abate & Winston Moore",
+  "reply_to": "mnmwebsitesforyou@gmail.com",
+  "footer": "\n\n--\nM&M Websites \u00b7 {MAILING_ADDRESS}\nNot interested? Reply \"unsubscribe\" (or just let us know) and we won't email you again.",
+  "allowed_urls": [
+    "https://mnmwebsitesforyou.com",
+    "https://www.linkedin.com/in/winston-moore-388425323/",
+    "https://www.linkedin.com/in/michael-abate-tsu/"
+  ],
+  "smtp_host": "smtppro.zoho.com",
+  "smtp_port": 587,
+  "ramp": {
+    "start": 5,
+    "step": 3,
+    "every_days": 3,
+    "max": 30
+  },
+  "gap_minutes": [
+    3,
+    9
+  ],
+  "global_gap_seconds": [
+    20,
+    90
+  ],
+  "business_hours": {
+    "start": "09:00",
+    "end": "16:30"
+  },
+  "skip_dates": [
+    "2026-11-26",
+    "2026-11-27",
+    "2026-12-24",
+    "2026-12-25",
+    "2026-12-31",
+    "2027-01-01"
+  ],
+  "daily_total_cap": 270,
+  "update_leads_csv": false,
+  "paths": {
+    "suppression_csv": "/var/data/suppression.csv",
+    "leads_csv": "/var/data/leads.csv",
+    "legacy_queue_json": "/var/data/queue.json",
+    "queue_json": "/var/data/queue-v2.json",
+    "send_log_csv": "/var/data/send-log.csv",
+    "state_json": "/var/data/state.json",
+    "secrets_env": "/var/data/secrets.env"
+  },
+  "inboxes": [
+    {
+      "address": "michael@getmnmwebsites.com",
+      "from_name": "Michael Abate",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "winston@getmnmwebsites.com",
+      "from_name": "Winston Moore",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "team@getmnmwebsites.com",
+      "from_name": "M&M Websites",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "michael@trymnmwebsites.com",
+      "from_name": "Michael Abate",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "winston@trymnmwebsites.com",
+      "from_name": "Winston Moore",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "team@trymnmwebsites.com",
+      "from_name": "M&M Websites",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "michael@mnmwebsiteshq.com",
+      "from_name": "Michael Abate",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "winston@mnmwebsiteshq.com",
+      "from_name": "Winston Moore",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    },
+    {
+      "address": "team@mnmwebsiteshq.com",
+      "from_name": "M&M Websites",
+      "start_date": "2026-12-02",
+      "auth": "app_password",
+      "enabled": true
+    }
+  ],
+  "imap_host": "imappro.zoho.com",
+  "imap_port": 993,
+  "worker": {
+    "window_et": [
+      "09:00",
+      "17:00"
+    ],
+    "replies_et": "16:00"
+  }
+}

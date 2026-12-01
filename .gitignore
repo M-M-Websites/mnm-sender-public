@@ -1,0 +1,31 @@
+# Secrets
+secrets.env
+*.env
+!secrets.env.example
+render_api_key
+secrets-backup/
+*.tgz
+*.tar
+*.tar.gz
+# Lead / PII / runtime data: never commit
+leads*.csv
+queue*.json
+suppression*.csv
+send-log*.csv
+state*.json
+worker-state.json
+replies-state.json
+replies-report*.md
+inbox-check.log
+*.log
+work/
+drafts/
+call-lists/
+call-list*
+incoming/
+config.json
+.send.lock
+__pycache__/
+*.pyc
+*.tmp
+*.bak*

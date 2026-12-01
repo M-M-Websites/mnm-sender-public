@@ -1,0 +1,44 @@
+{
+  "_comment": "Copy to config.json (gitignored). No passwords here: they go in secrets.env or env vars named in password_env.",
+  "live_enabled": false,
+  "mailing_address": "{MAILING_ADDRESS}",
+  "from_name": "Michael Abate & Winston Moore",
+  "reply_to": "mnmwebsitesforyou@gmail.com",
+  "footer": "\n\n--\nM&M Websites · {MAILING_ADDRESS}\nNot interested? Reply \"unsubscribe\" (or just let us know) and we won't email you again.",
+  "allowed_urls": [
+    "https://mnmwebsitesforyou.com",
+    "https://www.linkedin.com/in/winston-moore-388425323/",
+    "https://www.linkedin.com/in/michael-abate-tsu/"
+  ],
+  "smtp_host": "smtppro.zoho.com",
+  "smtp_port": 587,
+  "imap_host": "imappro.zoho.com",
+  "imap_port": 993,
+  "ramp": {"start": 10, "step": 3, "every_days": 3, "max": 30},
+  "gap_minutes": [3, 9],
+  "global_gap_seconds": [20, 90],
+  "business_hours": {"start": "09:00", "end": "16:30"},
+  "skip_dates": ["2026-11-26", "2026-11-27", "2026-12-24", "2026-12-25", "2026-12-31", "2027-01-01"],
+  "daily_total_cap": 270,
+  "update_leads_csv": false,
+  "paths": {
+    "suppression_csv": "../suppression.csv",
+    "leads_csv": "../leads.csv",
+    "legacy_queue_json": "../queue.json",
+    "queue_json": "queue-v2.json",
+    "send_log_csv": "send-log.csv",
+    "state_json": "state.json",
+    "secrets_env": "secrets.env"
+  },
+  "inboxes": [
+    {"address": "michael@DOMAIN1.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "winston@DOMAIN1.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "team@DOMAIN1.com",    "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "michael@DOMAIN2.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "winston@DOMAIN2.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "team@DOMAIN2.com",    "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "michael@DOMAIN3.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "winston@DOMAIN3.com", "start_date": "2026-12-14", "auth": "app_password", "enabled": true},
+    {"address": "team@DOMAIN3.com",    "start_date": "2026-12-14", "auth": "app_password", "enabled": true}
+  ]
+}
