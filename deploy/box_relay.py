@@ -32,7 +32,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "sender"))
 sys.path.insert(0, HERE)
 import mnm_common as C  # noqa: E402
-import cold_lint as COLD_LINT  # noqa: E402
 from relay_client import DEFAULT_URL, Relay  # noqa: E402
 from relay_sync import is_internal, is_system_sender, ID_RE  # noqa: E402
 
@@ -73,9 +72,6 @@ class Box:
         bad = [i for i, d in enumerate(drafts) if any(not (d.get(k) or "").strip() for k in DRAFT_KEYS)]
         if bad:
             raise SystemExit("drafts missing required keys at index %s" % bad)
-        rules = ["%s: %s" % (d.get("to"), e) for d in drafts for e in COLD_LINT.lint_draft(d)[0]]
-        if rules:  # same hard rules the worker enforces (TEMPLATE.md v3); fail here, before anything is uploaded
-            raise SystemExit("drafts break the cold-email rules (see TEMPLATE.md):\n  " + "\n  ".join(rules))
         q = C.load_json(self.queue, [])
         have = {C.norm_email(x.get("to")) for x in q}
         now = datetime.now().astimezone().isoformat(timespec="seconds")
