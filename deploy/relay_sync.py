@@ -37,7 +37,8 @@ import mnm_common as C  # noqa: E402
 INTERNAL_DOMAINS = ("getmnmwebsites.com", "trymnmwebsites.com", "mnmwebsiteshq.com")
 INTERNAL_ADDRESSES = (C.BUSINESS_EMAIL,)
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
-ALLOWED_CMDS = ("check_replies", "status", "smoke_test", "unsuppress_internal")
+ALLOWED_CMDS = ("check_replies", "status", "smoke_test", "unsuppress_internal", "mark_replied",
+                "purge_internal", "simulate")
 KEEP_RESULTS = 300
 
 
@@ -73,6 +74,36 @@ def merge_suppression(dst_path, rows, skip_internal=False):
 def is_system_sender(addr):
     from check_replies import SYSTEM_SENDER_RE
     return bool(SYSTEM_SENDER_RE.search(C.norm_email(addr)))
+
+
+def _emails_arg(v):
+    if isinstance(v, str):
+        v = re.split(r"[,\s]+", v)
+    return [C.norm_email(x) for x in (v or []) if "@" in str(x)][:50]
+
+
+def mark_replied(queue_path, supp_path, emails, today):
+    """A human replied: suppress the address and stop its follow-ups. Returns (suppressed_new, queue_items_flagged)."""
+    emails = set(emails)
+    added = sum(1 for e in sorted(emails) if C.add_suppression(supp_path, e, "replied (follow-ups stopped)", today))
+    q = C.load_json(queue_path, [])
+    n = 0
+    for it in q:
+        if C.norm_email(it.get("to")) in emails and not it.get("replied"):
+            it["replied"] = True
+            it.setdefault("followups_stopped", "replied")
+            n += 1
+    if n:
+        C.save_json_atomic(queue_path, q)
+    return added, n
+
+
+def purge_internal_queue(queue_path):
+    q = C.load_json(queue_path, [])
+    keep = [it for it in q if not is_internal(it.get("to"))]
+    if len(keep) != len(q):
+        C.save_json_atomic(queue_path, keep)
+    return len(q) - len(keep)
 
 
 def remove_internal_suppression(path):
@@ -190,7 +221,25 @@ class WorkerSync:
             return {"cmd": cmd, "rc": "refused (not allow-listed)"}
         if cmd == "unsuppress_internal":
             return {"cmd": cmd, "rc": 0, "removed": remove_internal_suppression(self.p("suppression.csv"))}
-        if cmd == "status":
+        if cmd == "mark_replied":
+            em = _emails_arg(c.get("emails"))
+            if not em:
+                return {"cmd": cmd, "rc": "refused (no emails)"}
+            added, flagged = mark_replied(self.p("queue-v2.json"), self.p("suppression.csv"), em,
+                                          datetime.now().date().isoformat())
+            return {"cmd": cmd, "rc": 0, "suppressed_new": added, "queue_flagged": flagged}
+        if cmd == "purge_internal":
+            return {"cmd": cmd, "rc": 0, "removed": purge_internal_queue(self.p("queue-v2.json"))}
+        if cmd == "simulate":
+            # Dry-run only (send.py --simulate refuses --live): shows what would go out at a future date.
+            start = str(c.get("start", ""))
+            if not re.match(r"^\d{4}-\d{2}-\d{2}(T[\d:]+)?([+-]\d{2}:\d{2})?$", start):
+                return {"cmd": cmd, "rc": "refused (start must be an ISO date)"}
+            if "T" not in start:
+                start += "T10:00:00-05:00"
+            args = ["send.py", "--config", self.cfg_path, "run", "--simulate", "--start", start,
+                    "--max", str(max(1, min(int(c.get("max", 20)), 100)))]
+        elif cmd == "status":
             args = ["send.py", "--config", self.cfg_path, "status"]
         elif cmd == "check_replies":
             days = max(1, min(int(c.get("days", 2)), 14))
@@ -209,6 +258,8 @@ class WorkerSync:
                 args.append("--bounce")
             if c.get("only"):
                 args += ["--only", str(c["only"])]
+            if c.get("followup"):
+                args.append("--followup")
         rc, out = self.run_child(args)
         return {"cmd": cmd, "rc": rc, "output": out[-6000:]}
 

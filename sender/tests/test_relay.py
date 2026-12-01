@@ -245,5 +245,90 @@ class SmokeAndClientTests(unittest.TestCase):
         self.assertEqual(seen["auth"], "Bearer tok")
 
 
+
+class FollowupRelayTests(unittest.TestCase):
+    def setUp(self):
+        self.dir, self.cfg = make_data_dir()
+        self.r = FakeRelay()
+        self.calls = []
+        self.ws = RS.WorkerSync(self.r, self.dir, self.cfg, "live", log=lambda s: None,
+                                run_child=lambda args: (self.calls.append(args) or (0, "ok")))
+        with open(os.path.join(self.dir, "suppression.csv"), "w") as fh:
+            fh.write("email,reason,date\n")
+        with open(os.path.join(self.dir, "queue-v2.json"), "w") as fh:
+            json.dump([{"to": "lead@biz.com", "business": "B", "status": "sent"},
+                       {"to": "mnmwebsitesforyou@gmail.com", "business": "T", "status": "sent"}], fh)
+
+    def test_mark_replied_suppresses_and_flags_queue(self):
+        res = self.ws.run_cmd({"cmd": "mark_replied", "emails": "Lead@Biz.com, junk"})
+        self.assertEqual((res["rc"], res["suppressed_new"], res["queue_flagged"]), (0, 1, 1))
+        q = json.load(open(os.path.join(self.dir, "queue-v2.json")))
+        self.assertTrue(q[0]["replied"])
+        self.assertIn("lead@biz.com", open(os.path.join(self.dir, "suppression.csv")).read())
+        self.assertIn("refused", self.ws.run_cmd({"cmd": "mark_replied", "emails": ""})["rc"])
+
+    def test_purge_internal_keeps_real_leads(self):
+        self.assertEqual(self.ws.run_cmd({"cmd": "purge_internal"})["removed"], 1)
+        q = json.load(open(os.path.join(self.dir, "queue-v2.json")))
+        self.assertEqual([x["to"] for x in q], ["lead@biz.com"])
+
+    def test_simulate_is_dry_run_only_and_validates_start(self):
+        self.ws.run_cmd({"cmd": "simulate", "start": "2026-12-08"})
+        args = self.calls[-1]
+        self.assertIn("--simulate", args)
+        self.assertNotIn("--live", args)
+        self.assertIn("2026-12-08T10:00:00-05:00", args)
+        self.assertIn("refused", self.ws.run_cmd({"cmd": "simulate", "start": "x; rm -rf /"})["rc"])
+
+
+class BoxFollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="mnm-box-fu-")
+        with open(os.path.join(self.root, "leads.csv"), "w", newline="") as fh:
+            fh.write(LEADS_HDR.rstrip() + ",response_status\r\nBiz One,,one@biz.com,GA,sent,2026-12-01,\r\n")
+        with open(os.path.join(self.root, "queue.json"), "w") as fh:
+            json.dump([{"to": "one@biz.com", "business": "Biz One", "status": "sent", "sent_from": "michael@getmnmwebsites.com",
+                        "sent_at": "2026-12-01T10:00:00-05:00", "message_id": "<a@x>"},
+                       {"to": "mnmwebsitesforyou@gmail.com", "business": "T", "status": "submitted"}], fh)
+        with open(os.path.join(self.root, "suppression.csv"), "w") as fh:
+            fh.write("email,reason,date\n")
+        self.r = FakeRelay()
+        self.box = BR.Box(self.root, self.r, out=lambda s: None)
+
+    def test_mark_replied_box_and_relay(self):
+        cid = self.box.mark_replied(["One@Biz.com"], "wants a look")
+        q = json.load(open(os.path.join(self.root, "queue.json")))
+        self.assertTrue(q[0]["replied"])
+        self.assertIn("one@biz.com", open(os.path.join(self.root, "suppression.csv")).read())
+        self.assertIn("replied", open(os.path.join(self.root, "leads.csv")).read())
+        self.assertEqual(self.r.get_json("inbox/cmd/%s.json" % cid)["emails"], ["one@biz.com"])
+        self.assertIn("box/suppression.csv", self.r.d)
+
+    def test_pull_carries_followups_and_stops(self):
+        st = {"queue_v2": [{"to": "one@biz.com", "business": "Biz One", "status": "sent",
+                            "followups": [{"step": 1, "sent_at": "2026-12-04T10:00:00-05:00", "message_id": "<f@x>"}],
+                            "followups_stopped": "replied"}], "drafts": {}, "cmds": {}, "mode": "live", "updated_at": "n"}
+        self.r.put_json("outbox/status.json", st)
+        self.box.pull(save_dir=os.path.join(self.root, "relay-out"))
+        q = json.load(open(os.path.join(self.root, "queue.json")))
+        self.assertEqual(q[0]["followups"][0]["step"], 1)
+        self.assertEqual(q[0]["followups_stopped"], "replied")
+
+    def test_capacity_counts_due_followups(self):
+        from datetime import date
+        cfg = os.path.join(DEPLOY, "config.render.json")
+        # business days 12/01 -> 12/04 = 3: follow-up 1 due; 45 caps on day 0, ramps after 3 business days
+        res = self.box.capacity(date(2026, 12, 4), cfg)
+        self.assertEqual(res["followups_due_not_yet_sent"], 1)
+        self.assertEqual(res["total_cap"], 72)  # 9 inboxes * (5 + 3)
+        self.assertEqual(res["new_lead_slots_left_today"], 71)
+        self.assertEqual(res["already_submitted_waiting"], 1)
+        self.assertEqual(res["find_this_many_new_leads"], 70)
+        self.assertEqual(self.box.capacity(date(2026, 12, 1), cfg)["followups_due_not_yet_sent"], 0)
+
+    def test_purge_internal_rows(self):
+        self.assertEqual(self.box.purge_internal(), 1)
+        self.assertEqual(len(json.load(open(os.path.join(self.root, "queue.json")))), 1)
+
 if __name__ == "__main__":
     unittest.main()

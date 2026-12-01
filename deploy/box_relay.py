@@ -14,8 +14,14 @@ The box files leads.csv / queue.json / suppression.csv stay the source of truth 
         download outbox/*, merge statuses into queue.json + leads.csv, union suppression
         (our own test addresses are never imported), save copies under relay-out/, push-history,
         print a summary.
-  python3 deploy/box_relay.py cmd <check_replies|status|smoke_test|unsuppress_internal> [--arg k=v ...]
+  python3 deploy/box_relay.py cmd <check_replies|status|smoke_test|unsuppress_internal|mark_replied|
+                                   purge_internal|simulate> [--arg k=v ...]
         queue a command for the worker (runs within ~5 min); see results with `pull` / `show-cmd`.
+  python3 deploy/box_relay.py mark-replied EMAIL... [--note TEXT]
+        a lead answered (read in the Gmail inbox): suppress + stop follow-ups in box files AND on the worker.
+  python3 deploy/box_relay.py capacity [--date YYYY-MM-DD]
+        today's new-lead slots = inbox caps (ramp) - follow-ups due - already sent/submitted.
+  python3 deploy/box_relay.py purge-internal      drop our own test addresses from queue.json
   python3 deploy/box_relay.py show-cmd <ID>
 """
 import argparse
@@ -134,7 +140,8 @@ class Box:
                 continue
             s = it.get("status", "queued")
             counts[s] = counts.get(s, 0) + 1
-            upd = {k: it[k] for k in ("sent_at", "sent_from", "message_id", "skip_reason", "bounce_note", "draft_id")
+            upd = {k: it[k] for k in ("sent_at", "sent_from", "message_id", "skip_reason", "bounce_note", "draft_id",
+                                      "followups", "followups_stopped", "replied")
                    if it.get(k)}
             upd["status"] = s
             if e in idx:
@@ -174,6 +181,103 @@ class Box:
                 if e and not is_internal(e) and not is_system_sender(e) and C.add_suppression(self.supp, e, r.get("reason") or "worker", r.get("date") or ""):
                     counts["suppression_added"] += 1
         return counts
+
+    # ------------------------------------------------------------------ #
+    def mark_replied(self, emails, note=""):
+        """Someone answered (read in the Gmail inbox): stop their follow-ups everywhere and keep the reply visible.
+        Box: suppression.csv + queue.json (replied) + leads.csv response_status. Worker: relay command."""
+        emails = [C.norm_email(e) for e in emails if "@" in e]
+        today = datetime.now().date().isoformat()
+        for e in emails:
+            C.add_suppression(self.supp, e, "replied (follow-ups stopped)", today)
+        q = C.load_json(self.queue, [])
+        n = 0
+        for it in q:
+            if C.norm_email(it.get("to")) in emails and not it.get("replied"):
+                it["replied"] = True
+                it.setdefault("followups_stopped", "replied")
+                n += 1
+        if n:
+            self._backup(self.queue)
+            C.save_json_atomic(self.queue, q)
+        rows = C.read_csv(self.leads)
+        m = 0
+        for r in rows:
+            if C.norm_email(r.get("email")) in emails and not (r.get("response_status") or "").strip():
+                r["response_status"] = ("replied " + today + (": " + note if note else ""))[:200]
+                m += 1
+        if m:
+            self._backup(self.leads)
+            buf = io.StringIO()
+            w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+            _write600(self.leads, buf.getvalue().encode())
+        self.push_history()
+        cid = self.cmd("mark_replied", {"emails": emails})
+        self.out("marked replied: %d address(es); queue rows %d, lead rows %d" % (len(emails), n, m))
+        return cid
+
+    def purge_internal(self):
+        """Remove our own test addresses from the box queue.json (they are never real leads)."""
+        q = C.load_json(self.queue, [])
+        keep = [x for x in q if not is_internal(x.get("to"))]
+        if len(keep) != len(q):
+            self._backup(self.queue)
+            C.save_json_atomic(self.queue, keep)
+        self.out("removed %d internal test row(s) from queue.json" % (len(q) - len(keep)))
+        return len(q) - len(keep)
+
+    def capacity(self, today=None, cfg_path=None):
+        """New-lead slots for `today`: sum of inbox caps (ramp) minus the follow-ups due today. Pure read."""
+        cfg = C.load_json(cfg_path or os.path.join(HERE, "config.render.json"), {})
+        today = today or datetime.now().date()
+        ramp = cfg.get("ramp", {"start": 5, "step": 3, "every_days": 3, "max": 30})
+        caps = {}
+        for ib in cfg.get("inboxes", []):
+            if not ib.get("enabled", True):
+                continue
+            start = datetime.strptime(ib.get("start_date", today.isoformat()), "%Y-%m-%d").date()
+            r = dict(ramp)
+            r["max"] = min(r["max"], int(ib.get("max_per_day", r["max"])))
+            caps[ib["address"]] = 0 if today < start else C.ramp_cap(start, today, r)
+        total_cap = min(sum(caps.values()), int(cfg.get("daily_total_cap", 270)))
+        inboxes = set(caps)
+        steps = (cfg.get("followups") or {}).get("steps") or [{"after_business_days": 3}, {"after_business_days": 7}]
+        enabled = bool((cfg.get("followups") or {}).get("enabled", False))
+        min_gap = int((cfg.get("followups") or {}).get("min_gap_business_days", 2))
+        due = sent_today = pending = 0
+        q = C.load_json(self.queue, [])
+        for it in q:
+            st = it.get("status")
+            if st == "submitted" or st == "queued":
+                pending += 1
+            if st != "sent" or it.get("sent_from") not in inboxes or not it.get("sent_at"):
+                continue
+            d0 = datetime.fromisoformat(it["sent_at"]).date()
+            if d0 == today:
+                sent_today += 1
+            for f in it.get("followups") or []:
+                if (f.get("sent_at") or "")[:10] == today.isoformat():
+                    sent_today += 1
+            if not enabled or it.get("replied") or it.get("followups_stopped"):
+                continue
+            fus = it.get("followups") or []
+            step = len(fus) + 1
+            if step > len(steps):
+                continue
+            if C.business_days_between(d0, today) < int(steps[step - 1].get("after_business_days", 3)):
+                continue
+            if fus and C.business_days_between(datetime.fromisoformat(fus[-1]["sent_at"]).date(), today) < min_gap:
+                continue
+            due += 1
+        slots = max(0, total_cap - due - sent_today)
+        res = {"date": today.isoformat(), "inbox_caps": sorted(set(caps.values())), "total_cap": total_cap,
+               "followups_due_not_yet_sent": due, "sent_today_by_new_sender": sent_today,
+               "already_submitted_waiting": pending, "new_lead_slots_left_today": slots,
+               "find_this_many_new_leads": max(0, slots - pending)}
+        self.out("capacity: %s" % json.dumps(res))
+        return res
 
     # ------------------------------------------------------------------ #
     def _set_lead_status(self, updates, only_from=None):
@@ -235,6 +339,12 @@ def main(argv=None):
     c = sub.add_parser("cmd")
     c.add_argument("name")
     c.add_argument("--arg", action="append", default=[], help="k=v (v parsed as JSON when possible)")
+    mr = sub.add_parser("mark-replied", help="a lead replied: stop follow-ups (box + worker)")
+    mr.add_argument("emails", nargs="+")
+    mr.add_argument("--note", default="")
+    sub.add_parser("purge-internal")
+    cp = sub.add_parser("capacity", help="how many new leads to find today (after follow-ups)")
+    cp.add_argument("--date")
     sc = sub.add_parser("show-cmd")
     sc.add_argument("id")
     a = ap.parse_args(argv)
@@ -255,6 +365,12 @@ def main(argv=None):
             except ValueError:
                 args[k] = v
         box.cmd(a.name, args)
+    elif a.cmd == "mark-replied":
+        box.mark_replied(a.emails, a.note)
+    elif a.cmd == "purge-internal":
+        box.purge_internal()
+    elif a.cmd == "capacity":
+        box.capacity(datetime.strptime(a.date, "%Y-%m-%d").date() if a.date else None)
     elif a.cmd == "show-cmd":
         st = box.relay.get_json("outbox/status.json", {}) or {}
         r = (st.get("cmds") or {}).get(a.id)

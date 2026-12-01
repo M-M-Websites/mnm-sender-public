@@ -84,3 +84,16 @@ that is not ours, never touches the queue, state or send log). After reply tests
   (`check_replies.py` for mail in the sending inboxes; `send.py mark-replied EMAIL` for replies that arrive in the Gmail
   Reply-To inbox). **The box routine must run `mark-replied` for every human reply it reads in the Gmail inbox, then
   `box_relay.py push-history`**, otherwise the worker cannot know about those replies.
+
+## Follow-ups through the relay (v3) and the routine's commands
+
+* Follow-ups only exist on the worker (`queue-v2.json` on the disk): same inbox, same thread, +3 and +7 business days.
+  `box_relay.py pull` copies `followups`, `followups_stopped` and `replied` back into the box `queue.json`.
+* **Replies read in the Gmail Reply-To inbox must be reported** with `python3 deploy/box_relay.py mark-replied EMAIL...`
+  (box suppression + queue + leads.csv, push-history, and a `mark_replied` command so the worker flags the thread
+  at once). Opt-out/bounce/reply mail that lands in the 9 sending inboxes is handled by the worker's `check_replies`.
+* `cmd simulate --arg start=YYYY-MM-DD` runs `send.py run --simulate` (dry-run only) on the worker's real queue to
+  show which follow-ups would go out on a future day. `cmd purge_internal` removes our own test rows from the
+  worker queue; `box_relay.py purge-internal` does the same for the box `queue.json`.
+* `python3 deploy/box_relay.py capacity` prints today's new-lead slots: sum of inbox caps (5 per inbox from
+  2026-12-01, +3 every 3 business days, max 30, total cap 270) minus follow-ups due and sends already made.
