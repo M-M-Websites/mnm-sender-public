@@ -18,3 +18,55 @@ Data (leads, queue, suppression, send log, state, secrets) is **never** in git; 
 1. `python deploy/check_logins.py` on the worker shows 9/9 `smtp=ok imap=ok`.
 2. Fresh seed uploaded right before cutover; live Gmail routine stopped (no double sending).
 3. `deploy/config.render.json` -> `"live_enabled": true` committed, AND env `MNM_MODE=live`.
+
+## Box <-> worker pipeline (relay), live since 2026-12-01
+
+The box (leads, drafting routine, source of truth) and the Render worker (SMTP/IMAP, disk) talk
+through a tiny private mailbox: **Cloudflare Worker `mnm-sender-relay` + one KV namespace** on the
+M&M Cloudflare account (free tier), `https://mnm-sender-relay.mnmwebsitesforyou.workers.dev`.
+Code: `deploy/relay/worker.js` (no secrets; only SHA-256 hashes of the tokens are bound).
+
+* Two bearer tokens, two roles. Box token (only on the box, `secrets-backup/relay_tokens.env`) may
+  write `box/*` + `inbox/*`. Worker token (Render env `MNM_RELAY_TOKEN`) may write only `outbox/*` and
+  delete `inbox/*`. No token = 401. Nothing PII ever goes in git (public or private).
+* Keys: `box/leads.csv`, `box/queue.json`, `box/suppression.csv` (history snapshot from the box) ·
+  `inbox/drafts/<id>.json` (new drafts) · `inbox/cmd/<id>.json` (commands) · `outbox/status.json`,
+  `outbox/suppression.csv`, `outbox/send-log.csv`, `outbox/replies-report.md` (worker results).
+* Worker side (`deploy/relay_sync.py`, called by `worker.py` every `worker.sync_minutes` = 5 and
+  after every send run): installs the box history on the disk (this is also the disk seed), unions
+  suppression, runs `send.py enqueue` on each new drafts file (verify + dedupe + content rules) and
+  deletes it, runs allow-listed commands (`check_replies`, `status`, `smoke_test`,
+  `unsuppress_internal`) once each, and publishes outbox/* (queue-v2 **without bodies**).
+* Box side (`deploy/box_relay.py`): merges outbox status into `queue.json` / `leads.csv`, unions
+  suppression (our own addresses are never imported), keeps copies in `relay-out/` (0600).
+
+### Commands for the routine (run on the box from /workspace/mnm-outreach)
+
+```bash
+# 1. start of every run: pull what the worker did (sent / skipped / bounced / opt-outs) -> box files
+python3 deploy/box_relay.py pull
+# 2. build drafts as before, but save them to a file instead of sending from Gmail:
+#    JSON list of {"to","subject","body","business","state","batch_date"}; body WITHOUT footer
+#    (send.py adds the opt-out line + mailing address). Then hand them to the worker:
+python3 deploy/box_relay.py submit drafts/drafts-YYYYMMDD-HHMM.json
+#    -> queue.json gets them as status "submitted" (so they count for dedupe), leads.csv -> "queued"
+# 3. optional: ask the worker for something now (runs within ~5 min), then pull again
+python3 deploy/box_relay.py cmd status
+python3 deploy/box_relay.py cmd check_replies --arg days=2
+python3 deploy/box_relay.py show-cmd <c-YYYYMMDD-HHMMSS>
+```
+
+The worker then sends on its own: weekdays 09:00-17:00 ET worker window, recipient-local
+09:00-16:30, ramp 5/inbox/day from 2026-12-01 (+3 every 3 business days, cap 30), gaps, suppression,
+one email per business ever (history = box leads.csv + queue.json + the worker send log). Replies
+are checked daily at 16:00 ET (or on `cmd check_replies`).
+
+### Tests on the live system
+`python3 deploy/box_relay.py cmd smoke_test --arg to=mnmwebsitesforyou@gmail.com --arg tag=t1 [--arg bounce=true]`
+sends one tagged "[M&M internal test]" email from every inbox to our own address (refuses anything
+that is not ours, never touches the queue, state or send log). After reply tests run
+`cmd unsuppress_internal` to drop our own addresses from the worker's suppression list.
+
+### Seeding / reseeding
+`python3 deploy/box_relay.py push-history` (the worker installs it on its next sync).
+`deploy/seed_disk.py` (tarball at /var/data/incoming/seed.tgz) still works as a manual fallback.

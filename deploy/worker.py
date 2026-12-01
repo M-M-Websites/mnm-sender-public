@@ -12,6 +12,10 @@ A small, dependency-free loop (stdlib only; `tzdata` is installed for zoneinfo):
       - MNM_MODE=dry-run   -> (DEFAULT) runs `send.py status` once a day and sends nothing.
   * Once a day at/after config "worker.replies_et" (default 16:00 ET) it runs check_replies.py
     (with --dry-run unless MNM_MODE=live) so bounces and opt-outs reach suppression.csv.
+  * Relay sync (deploy/relay_sync.py), when MNM_RELAY_TOKEN is set: every
+    config "worker.sync_minutes" (default 10) and right after each send run, it pulls the box's
+    history (leads.csv / queue.json / suppression.csv; this also seeds an empty disk), enqueues new
+    drafts, runs allow-listed commands and publishes status back for the box.
   * On SIGTERM (deploys/restarts) it stops the child process and exits cleanly.
 
 State lives on the persistent disk (MNM_DATA_DIR, default /var/data). The committed
@@ -121,6 +125,26 @@ def run_child(args, label):
     return p.returncode
 
 
+def make_syncer(data_dir, cfg_path, mode):
+    token = os.environ.get("MNM_RELAY_TOKEN", "").strip()
+    if not token:
+        log("relay: MNM_RELAY_TOKEN not set; relay sync off")
+        return None
+    import relay_client  # noqa: E402
+    import relay_sync  # noqa: E402
+    url = os.environ.get("MNM_RELAY_URL", relay_client.DEFAULT_URL)
+    return relay_sync.WorkerSync(relay_client.Relay(token, url), data_dir, cfg_path, mode, log=log)
+
+
+def do_sync(syncer):
+    try:
+        r = syncer.sync()
+        if r.get("drafts") or r.get("cmds") or r.get("published"):
+            log("relay: sync done %s" % r)
+    except Exception as e:  # never crash-loop on a relay problem
+        log("relay sync error: %s: %s" % (type(e).__name__, str(e)[:200]))
+
+
 def sleep_interruptible(seconds):
     end = time.time() + seconds
     while time.time() < end and not STOP:
@@ -148,11 +172,18 @@ def main():
         len([i for i in cfg.get("inboxes", []) if i.get("enabled", True)])))
 
     import seed_disk  # noqa: E402  (deploy/seed_disk.py)
+    syncer = make_syncer(data_dir, cfg_path, mode)
+    sync_every = 60 * int((cfg.get("worker") or {}).get("sync_minutes", 10))
+    last_sync = 0.0
     last_status_day = None
     while not STOP:
         now = datetime.now(ET)
         wstate = load_json(state_path, {})
         today = now.date().isoformat()
+
+        if syncer and time.time() - last_sync >= sync_every:
+            do_sync(syncer)
+            last_sync = time.time()
 
         # seed from an uploaded tarball if the disk has no history yet
         try:
@@ -168,6 +199,9 @@ def main():
                     log("live mode but disk is not seeded (leads.csv / queue.json missing); not sending")
                 else:
                     run_child(["send.py", "--config", cfg_path, "run", "--live"], "send.py run --live")
+                    if syncer:
+                        do_sync(syncer)
+                        last_sync = time.time()
             elif last_status_day != today:
                 run_child(["send.py", "--config", cfg_path, "status"], "send.py status (dry-run heartbeat)")
                 last_status_day = today

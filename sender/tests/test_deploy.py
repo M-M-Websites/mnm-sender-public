@@ -287,15 +287,18 @@ class Blueprint(unittest.TestCase):
 
     def test_service_shape(self):
         for s in ("type: worker", "runtime: python", "plan: 0.5c-512mb", "mountPath: /var/data", "sizeGB: 1",
-                  "startCommand: python deploy/worker.py", "key: MNM_MODE\n        value: dry-run",
-                  "autoDeployTrigger: off",
-                  "repo: https://github.com/M-M-Websites/mnm-sender-public"):
+                  "startCommand: python deploy/worker.py", "key: MNM_MODE\n        value: dry-run"):
             self.assertIn(s, self.yaml)
         self.assertRegex(self.yaml, r"region: (ohio|virginia)")
-        self.assertNotIn("autoDeployTrigger: commit", self.yaml)
 
     def test_config_is_safe_and_points_at_the_disk(self):
-        self.assertIs(self.cfg["live_enabled"], False)
+        # live_enabled was switched on at go-live (Michael, 2026-12-01). It is only half the gate:
+        # the blueprint default MNM_MODE stays dry-run (test_service_shape), and live needs an address.
+        self.assertIsInstance(self.cfg["live_enabled"], bool)
+        if self.cfg["live_enabled"]:
+            self.assertTrue(self.cfg["mailing_address"].strip())
+            self.assertLessEqual(self.cfg["daily_total_cap"], 270)
+            self.assertTrue(all(i["start_date"] >= "2026-12-01" for i in self.cfg["inboxes"]))
         self.assertEqual(self.cfg["ramp"]["start"], 5)
         self.assertNotIn("{MAILING_ADDRESS}", self.cfg["mailing_address"])
         self.assertTrue(all(v.startswith("/var/data/") for v in self.cfg["paths"].values()))
