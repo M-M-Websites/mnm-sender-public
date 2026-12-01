@@ -226,6 +226,8 @@ class SmokeAndClientTests(unittest.TestCase):
         self.assertTrue(RS.is_internal("MNMWebsitesForYou@gmail.com"))
         self.assertTrue(RS.is_internal("x@mnmwebsiteshq.com"))
         self.assertFalse(RS.is_internal("owner@gmail.com"))
+        self.assertTrue(RS.is_internal("mnmwebsitesforyou+e2e2@gmail.com"))
+        self.assertFalse(RS.is_internal("someoneelse+mnmwebsitesforyou@gmail.com"))
 
     def test_client_never_shows_token(self):
         r = RC.Relay("tok-SECRET-123")
@@ -325,6 +327,15 @@ class BoxFollowupTests(unittest.TestCase):
         self.assertEqual(res["already_submitted_waiting"], 1)
         self.assertEqual(res["find_this_many_new_leads"], 70)
         self.assertEqual(self.box.capacity(date(2026, 12, 1), cfg)["followups_due_not_yet_sent"], 0)
+
+    def test_rejection_from_another_draft_never_touches_a_submitted_row(self):
+        self.box.submit([draft(1)], "d-new")
+        st = {"queue_v2": [], "drafts": {"d-old": {"rejected": [{"to": "owner1@relay1.com", "why": ["x"]}]}},
+              "cmds": {}, "mode": "live", "updated_at": "n"}
+        self.r.put_json("outbox/status.json", st)
+        self.box.pull(save_dir=os.path.join(self.root, "relay-out"))
+        q = {x["to"]: x for x in json.load(open(os.path.join(self.root, "queue.json")))}
+        self.assertEqual(q["owner1@relay1.com"]["status"], "submitted")
 
     def test_purge_internal_rows(self):
         self.assertEqual(self.box.purge_internal(), 1)

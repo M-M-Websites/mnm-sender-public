@@ -166,7 +166,7 @@ class Box:
         for did, res in (st.get("drafts") or {}).items():
             for rj in res.get("rejected", []):
                 e = C.norm_email(rj.get("to"))
-                if e in idx and q[idx[e]].get("status") == "submitted":
+                if e in idx and q[idx[e]].get("status") == "submitted" and q[idx[e]].get("draft_id") in (did, None):
                     q[idx[e]].update(status="rejected", reject_reason="; ".join(rj.get("why") or []))
                     counts["rejected"] += 1
                     lead_updates.setdefault(e, ("skipped", None))

@@ -44,6 +44,8 @@ KEEP_RESULTS = 300
 
 def is_internal(addr):
     a = C.norm_email(addr)
+    if a.startswith("mnmwebsitesforyou+") and a.endswith("@gmail.com"):  # Gmail plus-tags land in our own inbox
+        a = C.BUSINESS_EMAIL
     return a in INTERNAL_ADDRESSES or C.email_domain(a) in INTERNAL_DOMAINS
 
 
