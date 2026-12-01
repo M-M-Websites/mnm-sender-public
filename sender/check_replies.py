@@ -40,6 +40,14 @@ INTERESTED_RE = re.compile(
     r"\b(interested|sounds good|let'?s (?:do|talk|see|set)|i'?d like to see|would like to see|show me|send (?:it|me|the)|"
     r"what time|when are you|set up a (?:call|zoom|time)|call me|give me a call|how much|what(?:'s| is) the (?:price|cost)|"
     r"tell me more|yes|sure)\b", re.I)
+# Service / notification senders (Zoho welcome + sign-in alerts etc.): never replies, never opt-outs.
+SYSTEM_SENDER_RE = re.compile(
+    r"^(no-?reply|do-?not-?reply|donotreply)[^@]*@"
+    r"|@([a-z0-9-]+\.)*(zoho\.com|zohoaccounts\.com|zohocorp\.com|zohomail\.com|render\.com|cloudflare\.com)$", re.I)
+# SMTP enhanced status code anywhere in a bounce body, e.g. "550 5.1.1" or "#5.1.1"
+ANY_STATUS_RE = re.compile(r"(?<![\d.])([45])\.(\d{1,3})\.(\d{1,3})(?![\d.])")
+STOP_LINE_RE = re.compile(r"^\s*(?:please\s+)?stop[.!]*\s*$", re.I | re.M)   # the whole reply is just "stop"
+OUR_FOOTER_RE = re.compile(r"^.*not interested\?\s*(?:just\s+)?reply.*$", re.I | re.M)       # our own opt-out line, quoted or not
 AUTO_RE = re.compile(r"(out of (the )?office|automatic reply|auto[- ]?reply|autoreply|away from|vacation)", re.I)
 STATUS_RE = re.compile(r"^Status:\s*([245])\.(\d{1,3})\.(\d{1,3})", re.I | re.M)
 FINAL_RCPT_RE = re.compile(r"^(?:Final|Original)-Recipient:\s*(?:rfc822;)?\s*<?([^\s>]+@[^\s>]+)>?", re.I | re.M)
@@ -97,22 +105,27 @@ def classify(msg, our_sent=None):
                 if a.lower() in our_sent:
                     addr = a.lower()
                     break
-        st = STATUS_RE.search(text)
+        st = STATUS_RE.search(text) or ANY_STATUS_RE.search(text)
         if st:
             code = "%s.%s.%s" % st.groups()
             kind = "hard_bounce" if st.group(1) == "5" else "soft_bounce"
         else:  # Gmail's human-readable bounces without a status line
-            perm = re.search(r"(address not found|does not exist|user unknown|no such user|"
-                             r"wasn'?t delivered|permanent(ly)? fail|mailbox unavailable)", text, re.I)
+            perm = re.search(r"(address not found|does not exist|user unknown|unknown user|no such user|"
+                             r"invalid (recipient|address)|recipient address rejected|user not found|"
+                             r"wasn'?t delivered|permanent(ly)? fail|mailbox unavailable|\b55[0-4]\b)", text, re.I)
             code, kind = ("unknown", "hard_bounce" if perm else "soft_bounce")
+            if kind == "soft_bounce":  # keep a short, address-free excerpt so unknown formats can be fixed
+                code = "unknown: " + ADDR_RE.sub("<addr>", re.sub(r"\s+", " ", text))[:160]
         if not addr:
             return {"kind": "ignore", "email": "", "detail": "bounce with no recipient found"}
         return {"kind": kind, "email": addr, "detail": "DSN %s" % code}
+    if SYSTEM_SENDER_RE.search(frm):
+        return {"kind": "ignore", "email": frm, "detail": "service/notification sender"}
     if (msg.get("Auto-Submitted", "no").lower() != "no") or AUTO_RE.search(subj) or \
             msg.get("X-Autoreply") or msg.get("X-Autorespond"):
         return {"kind": "auto_reply", "email": frm, "detail": subj[:80]}
-    body = strip_quoted(text)
-    if subj.strip().lower() == "unsubscribe" or OPT_OUT_RE.search(subj + "\n" + body[:600]):
+    body = OUR_FOOTER_RE.sub("", strip_quoted(text)).strip()
+    if subj.strip().lower() == "unsubscribe" or OPT_OUT_RE.search(subj + "\n" + body[:600]) or STOP_LINE_RE.search(body[:600]):
         return {"kind": "opt_out", "email": frm, "detail": (body[:120] or subj).replace("\n", " ")}
     if INTERESTED_RE.search(body[:800]):
         return {"kind": "interested", "email": frm, "detail": body[:200].replace("\n", " ")}
@@ -128,6 +141,25 @@ def apply_results(results, suppression_path, today, dry_run=False):
             if not dry_run and C.add_suppression(suppression_path, r["email"], reason, today):
                 added += 1
             elif dry_run:
+                added += 1
+    return added
+
+
+def apply_replied(results, suppression_path, today, own_addresses=(), dry_run=False):
+    """Any human reply (interested or not) ends the follow-ups: add the sender, and the address we
+    originally emailed in that thread (`thread_to`), to suppression.csv as 'replied'. Auto-replies,
+    our own addresses and soft bounces never count. Separate from apply_results on purpose."""
+    own = {C.norm_email(a) for a in own_addresses} | {C.BUSINESS_EMAIL}
+    added = 0
+    for r in results:
+        if r["kind"] not in ("reply", "interested"):
+            continue
+        for e in {C.norm_email(r.get("email")), C.norm_email(r.get("thread_to"))} - {""}:
+            if e in own or "@" not in e:
+                continue
+            if dry_run:
+                added += 1
+            elif C.add_suppression(suppression_path, e, "replied (follow-ups stopped)", today):
                 added += 1
     return added
 
@@ -190,7 +222,9 @@ def main(argv=None):
     state_path = os.path.join(cfg.dir, "replies-state.json")
     state = C.load_json(state_path, {"seen": []})
     seen = set(state["seen"])
-    our_sent = {C.norm_email(r["to"]) for r in C.read_csv(cfg.send_log) if r.get("result") == "sent"}
+    sent_rows = [r for r in C.read_csv(cfg.send_log) if r.get("result") == "sent"]
+    our_sent = {C.norm_email(r["to"]) for r in sent_rows}
+    sent_by_mid = {(r.get("message_id") or "").strip(): C.norm_email(r["to"]) for r in sent_rows if r.get("message_id")}
     results = []
     if a.eml is not None:
         for p in a.eml:
@@ -209,18 +243,22 @@ def main(argv=None):
             try:
                 for mid, m in fetch_inbox(ib, sec, a.days, seen, imap_host=cfg.imap_host, imap_port=cfg.imap_port):
                     r = classify(m, our_sent)
+                    refs = ((m.get("In-Reply-To") or "") + " " + (m.get("References") or "")).split()
+                    r["thread_to"] = next((sent_by_mid[x] for x in refs if x in sent_by_mid), "")
                     r["inbox"] = ib["address"]
                     results.append(r)
                     seen.add(mid)
             except Exception as e:
                 print("ERROR %s: %s" % (ib["address"], type(e).__name__))
     n = apply_results(results, cfg.suppression, today, dry_run=a.dry_run)
+    n_replied = apply_replied(results, cfg.suppression, today, [i["address"] for i in cfg.inboxes], dry_run=a.dry_run)
     report = write_report(os.path.join(cfg.dir, "replies-report%s.md" % (".dryrun" if a.dry_run else "")), results, today)
     if not a.dry_run and a.eml is None:
         state["seen"] = sorted(seen)
         C.save_json_atomic(state_path, state)
     print(report)
     print("%s %d address(es) to suppression.csv" % ("would add" if a.dry_run else "added", n))
+    print("%s %d replier(s) to suppression.csv (stops follow-ups)" % ("would add" if a.dry_run else "added", n_replied))
 
 
 if __name__ == "__main__":

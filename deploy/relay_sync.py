@@ -70,9 +70,15 @@ def merge_suppression(dst_path, rows, skip_internal=False):
     return n
 
 
+def is_system_sender(addr):
+    from check_replies import SYSTEM_SENDER_RE
+    return bool(SYSTEM_SENDER_RE.search(C.norm_email(addr)))
+
+
 def remove_internal_suppression(path):
+    """Drop our own addresses (test replies/bounces) and service senders mis-read as opt-outs."""
     rows = C.read_csv(path)
-    keep = [r for r in rows if not is_internal(r.get("email"))]
+    keep = [r for r in rows if not (is_internal(r.get("email")) or is_system_sender(r.get("email")))]
     if len(keep) == len(rows):
         return 0
     buf = io.StringIO()

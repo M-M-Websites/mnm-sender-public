@@ -174,5 +174,53 @@ class Imap(unittest.TestCase):
             self.assertEqual((cfg.imap_host, cfg.imap_port), ("imap.gmail.com", 993))
 
 
+
+class ClassifierHardening(unittest.TestCase):
+    def test_service_senders_are_never_opt_outs(self):
+        m = msg("""
+From: Zoho Accounts <noreply@zohoaccounts.com>
+To: michael@spare1.com
+Subject: New sign-in to your Zoho account
+
+If this wasn't you, report spam or unsubscribe from alerts.
+""")
+        self.assertEqual(R.classify(m)["kind"], "ignore")
+
+    def test_lead_with_support_address_still_counts(self):
+        m = msg("""
+From: Shop Support <support@shop.com>
+To: michael@spare1.com
+Subject: Re: Website
+
+Not interested, thanks.
+""")
+        self.assertEqual(R.classify(m)["kind"], "opt_out")
+
+    def test_bounce_with_inline_status_code_is_hard(self):
+        m = msg("""
+From: Mail Delivery System <mailer-daemon@mx.zoho.com>
+To: michael@spare1.com
+Subject: Undelivered Mail Returned to Sender
+
+This message was created automatically by mail delivery software.
+A message that you sent could not be delivered to one or more of its recipients.
+gone@shop.com, ERROR CODE :550 - 5.1.1 Mailbox does not exist
+""")
+        r = R.classify(m, {"gone@shop.com"})
+        self.assertEqual((r["kind"], r["email"]), ("hard_bounce", "gone@shop.com"))
+        self.assertIn("5.1.1", r["detail"])
+
+    def test_unknown_bounce_detail_hides_addresses(self):
+        m = msg("""
+From: postmaster@mx.example.net
+To: michael@spare1.com
+Subject: Delivery has failed
+
+We will retry later for gone@shop.com.
+""")
+        r = R.classify(m, {"gone@shop.com"})
+        self.assertEqual(r["kind"], "soft_bounce")
+        self.assertNotIn("gone@shop.com", r["detail"])
+
 if __name__ == "__main__":
     unittest.main()
