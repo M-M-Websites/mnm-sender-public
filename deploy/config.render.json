@@ -1,6 +1,6 @@
 {
-  "_comment": "Render worker config (committed; NO passwords). Copied to /var/data/config.json by deploy/worker.py. Passwords come from MNM_SMTP_PASSWORD_* env vars. live_enabled set true 2026-12-01 with Michael's go-live OK (env MNM_MODE=live is the second gate).",
-  "live_enabled": true,
+  "_comment": "Render worker config (committed; NO passwords). Copied to /var/data/config.json by deploy/worker.py. Passwords come from MNM_SMTP_PASSWORD_* env vars. live_enabled is FALSE: Michael put real sending ON HOLD 2026-12-01 (profile pics + template rewrite first). Needs true here AND env MNM_MODE=live to send.",
+  "live_enabled": false,
   "mailing_address": "3379 Aztec Rd, Doraville, GA 30340",
   "from_name": "Michael Abate & Winston Moore",
   "reply_to": "mnmwebsitesforyou@gmail.com",

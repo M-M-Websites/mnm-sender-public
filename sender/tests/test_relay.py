@@ -129,6 +129,12 @@ class WorkerSyncTests(unittest.TestCase):
         self.assertIn("--days 14", cmds["c-4"]["output"])
         self.assertEqual(self.r.list("inbox/"), [])
 
+    def test_check_replies_dry_run_unless_live_or_apply(self):
+        ws = RS.WorkerSync(self.r, self.dir, self.cfg, "dry-run", log=self.logs.append,
+                           run_child=lambda args: (0, " ".join(args)))
+        self.assertIn("--dry-run", ws.run_cmd({"cmd": "check_replies"})["output"])
+        self.assertNotIn("--dry-run", ws.run_cmd({"cmd": "check_replies", "apply": True})["output"])
+
     def test_unsuppress_internal_only_removes_our_addresses(self):
         p = os.path.join(self.dir, "suppression.csv")
         with open(p, "w") as fh:

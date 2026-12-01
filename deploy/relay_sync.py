@@ -189,7 +189,9 @@ class WorkerSync:
         elif cmd == "check_replies":
             days = max(1, min(int(c.get("days", 2)), 14))
             args = ["check_replies.py", "--config", self.cfg_path, "--days", str(days)]
-            if self.mode != "live":
+            # apply=true lets an internal reply test write suppression.csv even in dry-run mode
+            # (suppression writes never send anything)
+            if self.mode != "live" and not c.get("apply"):
                 args.append("--dry-run")
         else:  # smoke_test: only ever to internal addresses (smoke_test.py enforces this too)
             to = c.get("to", C.BUSINESS_EMAIL)
