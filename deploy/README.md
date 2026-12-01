@@ -97,3 +97,40 @@ that is not ours, never touches the queue, state or send log). After reply tests
   worker queue; `box_relay.py purge-internal` does the same for the box `queue.json`.
 * `python3 deploy/box_relay.py capacity` prints today's new-lead slots: sum of inbox caps (5 per inbox from
   2026-12-01, +3 every 3 business days, max 30, total cap 270) minus follow-ups due and sends already made.
+
+## Routine runbook (live since 2026-12-01; exact commands)
+
+Run from `/workspace/mnm-outreach` on the box. Never print `secrets-backup/*`. Never send cold email from the Gmail inbox any more.
+
+```bash
+cd /workspace/mnm-outreach
+# 1. what the worker did since last time (sent / bounced / skipped, follow-ups, opt-outs) -> queue.json, leads.csv, suppression.csv
+python3 deploy/box_relay.py pull
+# 2. read replies in mnmwebsitesforyou@gmail.com (Gmail connector user-Gmail--mnm, read-only: search_emails
+#    "in:inbox newer_than:2d -from:mailer-daemon", read_email). For EVERY human reply, interested or "no thanks":
+python3 deploy/box_relay.py mark-replied owner@theirbusiness.com --note "interested, asked for a time"
+#    (suppresses the address, stops its 2 follow-ups on the box AND on the worker, sets leads.csv response_status).
+#    Never reply/archive/delete from the routine; interested replies go to Michael.
+# 3. how many NEW leads to find today (inbox caps from the ramp minus follow-ups due minus already sent/submitted)
+python3 deploy/box_relay.py capacity
+#    -> "find_this_many_new_leads": N   (leave 2-3 spare so follow-ups are never starved)
+# 4. find N leads (existing lead-search process), append to leads.csv with email_status=queued (verified owner
+#    first name only; website_status true; email verified), then build compliant drafts:
+python3 sender/cold_template.py leads.csv --status queued --limit N --batch-date $(date +%F) --out drafts/batch-$(date +%F-%H%M).json
+#    stderr lists "NEEDS HAND-WRITTEN OPENER" leads: write those as JSON by hand (same keys, body from TEMPLATE.md,
+#    {PARTNER} token, no footer) and append to the file. Check them: python3 -c "import sys,json;sys.path.insert(0,'sender');import cold_lint as L;[print(d['to'],L.lint_draft(d)[0]) for d in json.load(open('drafts/FILE.json'))]"
+# 5. hand them over (fails before upload if any draft breaks the cold-email rules)
+python3 deploy/box_relay.py submit drafts/batch-YYYY-MM-DD-HHMM.json
+# 6. daily check (any time after ~5 min): worker sync, caps, queue
+python3 deploy/box_relay.py cmd status      # then, 5 min later:
+python3 deploy/box_relay.py pull && python3 deploy/box_relay.py show-cmd <c-id printed above>
+```
+
+Daily capacity: each of the 9 inboxes may send 5/day on 2026-12-01..12-03, then +3 every 3 business days
+(8, 11, 14, ... max 30; total cap 270/day). Follow-ups (+3 and +7 business days, same inbox) use the same caps and
+go first, so new-lead slots = total cap - follow-ups due. With no follow-ups yet that is 45 new leads/day through
+2026-12-03; from 2026-12-04 the 12-01 cohort's follow-ups start taking slots, and in steady state about one third
+of each day's cap goes to new leads (cap 72 -> ~24 new + 24 follow-up 1 + 24 follow-up 2). `box_relay.py capacity` does the exact arithmetic
+for any day (`--date YYYY-MM-DD`).
+Drafts you submit are sent by the worker on its own the same day, in recipients' business hours (9:00-16:30 local),
+weekdays, worker window 9:00-17:00 ET; whatever is left waits for the next business day.
