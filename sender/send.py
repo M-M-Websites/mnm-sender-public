@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M&M Websites multi-inbox cold-email sender (one email per business, no follow-ups).
+"""M&M Websites multi-inbox cold-email sender (one first email per business + 2 same-thread follow-ups).
 
 DEFAULT IS DRY-RUN. Nothing is sent unless ALL of these are true:
   * you pass --live on the command line,
@@ -12,7 +12,14 @@ Commands
   python3 send.py status                            today's caps, sent counts, queue sizes
   python3 send.py run [--simulate] [--once] [--max N]          dry-run (default)
   python3 send.py run --live                        real sending (see gates above)
-  python3 send.py preview <queue-index>             print the exact message that would go out
+  python3 send.py preview <queue-index> [--step N]  print the exact message that would go out (N = follow-up)
+  python3 send.py mark-replied EMAIL...             someone replied: stop their follow-ups (writes suppression.csv)
+
+Follow-ups (config "followups": {"enabled": true, ...}): at most 2, same inbox, same thread
+(In-Reply-To/References + "Re: <subject>"), one-liners from cold_template.FOLLOWUP_TEXTS, due 3 and
+7 business days after the first email. They stop on any reply, opt-out or bounce: all of those end
+up in suppression.csv (check_replies.py, mark-replied) and are re-checked right before every send.
+Drafts are linted (cold_lint.py) at enqueue and again right before sending.
 
 Draft format (JSON list), same keys as ../queue.json:
   {"to", "subject", "body", "business", "state", "batch_date"}
@@ -38,6 +45,8 @@ from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, make_msgid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cold_lint as L  # noqa: E402
+import cold_template as T  # noqa: E402
 import mnm_common as C  # noqa: E402
 import verify_email  # noqa: E402
 
@@ -50,7 +59,7 @@ BANNED_PATTERNS = [
     (re.compile(r"\$\s?\d"), "mentions a price"),
     (re.compile(r"\b(mockup|mock-up|concept)\b", re.I), "calls the site a mockup/concept"),
     (re.compile(r"\[[^\]]+\]"), "leftover [placeholder]"),
-    (re.compile(r"\{[A-Z_]+\}"), "leftover {PLACEHOLDER}"),
+    (re.compile(r"\{(?!PARTNER\})[A-Z_]+\}"), "leftover {PLACEHOLDER}"),
 ]
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"')\]]+", re.I)
 
@@ -76,9 +85,17 @@ class Config:
         self.live_enabled = bool(cfg.get("live_enabled", False))
         self.mailing_address = cfg.get("mailing_address", C.ADDRESS_PLACEHOLDER)
         self.reply_to = cfg.get("reply_to", C.BUSINESS_EMAIL)
-        self.from_name = cfg.get("from_name", "Michael Abate & Winston Moore")
+        self.from_name = cfg.get("from_name", "Michael Abate")
         self.footer_tpl = cfg.get("footer", DEFAULT_FOOTER)
+        self.followup_footer_tpl = cfg.get("followup_footer", DEFAULT_FOLLOWUP_FOOTER)
         self.allowed_urls = cfg.get("allowed_urls", [])
+        self.personas = dict(T.PERSONAS)
+        for k, v in (cfg.get("personas") or {}).items():
+            self.personas[k] = dict(self.personas.get(k, {}), **v)
+        fu = cfg.get("followups") or {}
+        self.followups_enabled = bool(fu.get("enabled", False))   # off unless the config opts in
+        self.followup_steps = fu.get("steps") or [{"after_business_days": 3}, {"after_business_days": 7}]
+        self.followup_min_gap = int(fu.get("min_gap_business_days", 2))
         self.inboxes = [i for i in cfg.get("inboxes", []) if i.get("enabled", True)]
         self.ramp = cfg.get("ramp", {"start": 10, "step": 3, "every_days": 3, "max": 30})
         self.gap = cfg.get("gap_minutes", [3, 9])
@@ -97,8 +114,10 @@ class Config:
         return bool(a) and C.ADDRESS_PLACEHOLDER not in a
 
 
-DEFAULT_FOOTER = ("\n\n--\nM&M Websites · {MAILING_ADDRESS}\n"
-                  "Not interested? Reply \"unsubscribe\" (or just let us know) and we won't email you again.")
+DEFAULT_FOOTER = ("\n\n{SENDER_NAME}\nM&M Websites, {SENDER_TOWN}\nmnmwebsitesforyou.com\n\n{MAILING_ADDRESS}\n"
+                  "Not interested? Reply \"no thanks\" and I won't email you again.")
+DEFAULT_FOLLOWUP_FOOTER = ("\n\n{SENDER_NAME}\n\n{MAILING_ADDRESS}\n"
+                           "Not interested? Reply \"no thanks\" and I won't email you again.")
 
 
 # --------------------------------------------------------------------------- #
@@ -142,25 +161,36 @@ def content_problems(item, cfg):
         probs.append("body already has a footer; send.py adds it")
     if "already built" not in item.get("body", "").lower():
         probs.append("missing the 'already built a full website' line")
+    errs, _warns = L.lint_draft(item, list(cfg.personas.values()))
+    probs += ["cold-email lint: " + e for e in errs]
     for k in ("to", "subject", "body", "business", "state"):
         if not (item.get(k) or "").strip():
             probs.append("missing %s" % k)
     return probs
 
 
-def build_message(item, inbox, cfg, now):
+def build_message(item, inbox, cfg, now, step=0):
+    """step 0 = the first email; step N = follow-up N, sent in the same thread as the first."""
     msg = EmailMessage()
     domain = inbox["address"].rsplit("@", 1)[1]
     msg["From"] = formataddr((inbox.get("from_name") or cfg.from_name, inbox["address"]))
     msg["To"] = item["to"]
-    msg["Subject"] = item["subject"]
+    subject = item["subject"]
+    if step:
+        if not subject.lower().startswith("re:"):
+            subject = "Re: " + subject
+        msg["In-Reply-To"] = item["message_id"]
+        msg["References"] = item["message_id"]
+    msg["Subject"] = subject
     msg["Date"] = format_datetime(now)
     msg["Message-ID"] = make_msgid(domain=domain)
     msg["Reply-To"] = cfg.reply_to
     msg["List-Unsubscribe"] = "<mailto:%s?subject=unsubscribe>" % inbox["address"]
     address = cfg.mailing_address if cfg.address_ready() else C.ADDRESS_PLACEHOLDER
-    footer = cfg.footer_tpl.replace(C.ADDRESS_PLACEHOLDER, address)
-    msg.set_content(item["body"].rstrip() + footer)
+    tpl = cfg.followup_footer_tpl if step else cfg.footer_tpl
+    footer = T.render_footer(tpl, inbox, address, cfg.personas)
+    text = T.FOLLOWUP_TEXTS[step] if step else T.render_body(item["body"], inbox, cfg.personas)
+    msg.set_content(text.rstrip() + footer)
     return msg
 
 
@@ -250,6 +280,7 @@ class Sender:
         self.state = C.load_json(self.state_path, {"inboxes": {}, "days": {}})
         self.queue = C.load_json(self.queue_path, [])
         self.dry_status = {}  # dry-run outcomes kept in memory only
+        self.dry_fu = {}      # dry-run follow-ups sent this run: queue index -> [steps]
         self.suppression = C.load_suppression(cfg.suppression)
         self.history = C.History(cfg.leads, cfg.legacy_queue, cfg.send_log)
         self.disabled = set()
@@ -339,6 +370,88 @@ class Sender:
             probs.append("no enabled inboxes")
         return probs
 
+    # ---- follow-ups (same thread, from the same inbox) ------------------- #
+    def followups_done(self, i):
+        done = [f.get("step") for f in (self.queue[i].get("followups") or [])]
+        return sorted(set(done) | set(self.dry_fu.get(i, [])))
+
+    def followup_blockers(self, i, step):
+        """Hard reasons this follow-up must not go out (checked right before every send)."""
+        item = self.queue[i]
+        why = []
+        if C.is_suppressed(item.get("to"), self.suppression):
+            why.append("suppressed (opt-out, bounce or replied)")
+        if item.get("status") != "sent" or item.get("replied") or item.get("followups_stopped"):
+            why.append("not an active sent thread")
+        if not item.get("message_id", "").startswith("<"):
+            why.append("no Message-ID to thread on")
+        if item.get("sent_from") not in {ib["address"] for ib in self.cfg.inboxes}:
+            why.append("original was not sent from one of our inboxes")
+        errs, _ = L.lint_followup("Re: " + item.get("subject", ""), T.FOLLOWUP_TEXTS.get(step, ""), step)
+        why += ["follow-up lint: " + e for e in errs]
+        return why
+
+    def followups_due(self, now):
+        """[(queue_index, step)] whose time has come (business days since the first email, ET)."""
+        if not self.cfg.followups_enabled:
+            return []
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        today = now.astimezone(et).date()
+        out = []
+        for i, it in enumerate(self.queue):
+            if it.get("status") != "sent" or not it.get("sent_at") or not it.get("sent_from") \
+                    or it.get("replied") or it.get("followups_stopped"):
+                continue
+            done = self.followups_done(i)
+            step = len(done) + 1
+            if step > len(self.cfg.followup_steps):
+                continue
+            try:
+                first = datetime.fromisoformat(it["sent_at"]).astimezone(et).date()
+            except ValueError:
+                continue
+            need = int(self.cfg.followup_steps[step - 1].get("after_business_days", 3))
+            if C.business_days_between(first, today) < need:
+                continue
+            if step > 1:
+                prev = [f for f in (it.get("followups") or []) if f.get("step") == step - 1]
+                if prev:
+                    pd = datetime.fromisoformat(prev[-1]["sent_at"]).astimezone(et).date()
+                    if C.business_days_between(pd, today) < self.cfg.followup_min_gap:
+                        continue
+            out.append((i, step))
+        return out
+
+    def inbox_ready(self, addr, now):
+        for ib in self.cfg.inboxes:
+            if ib["address"] != addr or addr in self.disabled:
+                continue
+            today = self._today()
+            st = self._inbox_state(addr, today.isoformat())
+            if st["sent_today"] >= self.inbox_cap(ib, today):
+                return None
+            nxt = datetime.fromisoformat(st["next_at"]) if st.get("next_at") else None
+            if nxt and nxt > now:
+                return None
+            return ib
+        return None
+
+    def record_followup(self, i, step, mid, now):
+        if self.mode == "dry-run":
+            self.dry_fu.setdefault(i, []).append(step)
+            return
+        self.queue[i].setdefault("followups", []).append(
+            {"step": step, "sent_at": now.astimezone().isoformat(timespec="seconds"), "message_id": mid})
+        C.save_json_atomic(self.queue_path, self.queue)
+
+    def stop_followups(self, i, why):
+        if self.mode == "live":
+            self.queue[i]["followups_stopped"] = why
+            C.save_json_atomic(self.queue_path, self.queue)
+        else:
+            self.dry_fu.setdefault(i, []).extend(range(1, len(self.cfg.followup_steps) + 1))
+
     # ---- main loop ------------------------------------------------------ #
     def run(self, once=False, max_sends=None, idle_exit_after=timedelta(minutes=30)):
         if self.mode == "live":
@@ -356,10 +469,11 @@ class Sender:
                 self.out("daily total cap reached (%d)" % self.cfg.daily_total_cap)
                 break
             pending = [i for i in range(len(self.queue)) if self.status_of(i) == "queued"]
-            if not pending:
+            now = self.clock.now()
+            due_fu = self.followups_due(now)
+            if not pending and not due_fu:
                 self.out("queue empty")
                 break
-            now = self.clock.now()
             # drop blocked items first
             for i in list(pending):
                 why = self.blockers(self.queue[i])
@@ -370,6 +484,40 @@ class Sender:
             ready = [i for i in pending if C.in_business_hours(
                 now, self.queue[i].get("state"), self.cfg.hours["start"], self.cfg.hours["end"],
                 self.cfg.skip_dates)]
+            # follow-ups go first: same inbox and thread as the first email, one-liners
+            fu_pick = None
+            for i, step in due_fu:
+                why = self.followup_blockers(i, step)
+                if why:
+                    self.log(self.queue[i].get("sent_from", ""), self.queue[i], "", "skipped",
+                             "followup %d blocked: %s" % (step, "; ".join(why)))
+                    self.stop_followups(i, "; ".join(why))
+                    continue
+                if not C.in_business_hours(now, self.queue[i].get("state"), self.cfg.hours["start"],
+                                           self.cfg.hours["end"], self.cfg.skip_dates):
+                    continue
+                ib = self.inbox_ready(self.queue[i]["sent_from"], now)
+                if ib is not None:
+                    fu_pick = (i, step, ib)
+                    break
+            if fu_pick:
+                idle_since = None
+                g = self.state.get("global_next_at")
+                if g and datetime.fromisoformat(g) > now:
+                    self.clock.sleep((datetime.fromisoformat(g) - now).total_seconds())
+                    continue
+                if self.send_one(fu_pick[0], self.queue[fu_pick[0]], fu_pick[2], step=fu_pick[1]):
+                    sent += 1
+                    if once:
+                        break
+                continue
+            if not pending:
+                idle_since = idle_since or now
+                if once or now - idle_since >= idle_exit_after:
+                    self.out("no follow-up is sendable right now")
+                    break
+                self.clock.sleep(60)
+                continue
             inbox, earliest = self.pick_inbox()
             g = self.state.get("global_next_at")
             if inbox is not None and g and datetime.fromisoformat(g) > now:
@@ -396,12 +544,20 @@ class Sender:
                     break
         return sent
 
-    def send_one(self, i, item, inbox):
+    def send_one(self, i, item, inbox, step=0):
         now = self.clock.now()
         today = self._today().isoformat()
         addr = inbox["address"]
-        msg = build_message(item, inbox, self.cfg, now)
+        msg = build_message(item, inbox, self.cfg, now, step=step)
         mid = msg["Message-ID"]
+        final = L.lint_rendered(msg.get_content())
+        if final:
+            self.log(addr, item, mid, "skipped", ("followup %d: " % step if step else "") + "; ".join(final))
+            if step:
+                self.stop_followups(i, "; ".join(final))
+            else:
+                self.set_status(i, "skipped", skip_reason="; ".join(final))
+            return False
         st = self._inbox_state(addr, today)
         try:
             self.transport.send(inbox, msg)
@@ -415,7 +571,7 @@ class Sender:
             if 500 <= code < 600:
                 C.add_suppression(self.cfg.suppression, item["to"], "hard bounce at send (%d)" % code, today)
                 self.set_status(i, "bounced", bounce_note="refused %d at send" % code)
-            self.log(addr, item, mid, "refused", str(code))
+            self.log(addr, item, mid, "refused", ("followup %d: " % step if step else "") + str(code))
             return False
         except Exception as e:  # network etc. -> leave queued, back off this inbox
             st["next_at"] = (now + timedelta(minutes=15)).isoformat()
@@ -427,16 +583,21 @@ class Sender:
         st["next_at"] = (now + timedelta(minutes=gap)).isoformat()
         self.state["days"][today] = self.state["days"].get(today, 0) + 1
         self.state["global_next_at"] = (now + timedelta(seconds=self.rng.uniform(*self.cfg.global_gap))).isoformat()
-        self.history.mark(item["to"], item["business"])
-        if self.mode == "live" and self.cfg.update_leads_csv:
-            mark_lead_sent(self.cfg.leads, item["to"], today)
-        self.set_status(i, "sent", sent_at=now.astimezone().isoformat(timespec="seconds"),
-                        message_id=mid, sent_from=addr)
+        if step:
+            self.record_followup(i, step, mid, now)
+        else:
+            self.history.mark(item["to"], item["business"])
+            if self.mode == "live" and self.cfg.update_leads_csv:
+                mark_lead_sent(self.cfg.leads, item["to"], today)
+            self.set_status(i, "sent", sent_at=now.astimezone().isoformat(timespec="seconds"),
+                            message_id=mid, sent_from=addr)
+        note = ("followup %d" % step) if step else ""
         self.log(addr, item, mid, "would_send" if self.mode == "dry-run" else "sent",
-                 "dry-run, nothing sent" if self.mode == "dry-run" else "")
-        self.out("%s %s -> %s (%s) via %s" % ("[DRY]" if self.mode == "dry-run" else "SENT",
-                                               now.astimezone().strftime("%a %H:%M %Z"),
-                                               item["to"], item["business"], addr))
+                 ("dry-run, nothing sent" if self.mode == "dry-run" else "") + ((" " if self.mode == "dry-run" and note else "") + note))
+        self.out("%s %s -> %s (%s) via %s%s" % ("[DRY]" if self.mode == "dry-run" else "SENT",
+                                                 now.astimezone().strftime("%a %H:%M %Z"),
+                                                 item["to"], item["business"], addr,
+                                                 " [follow-up %d]" % step if step else ""))
         self._save_state()
         return True
 
@@ -544,18 +705,26 @@ def main(argv=None):
     r.add_argument("--once", action="store_true")
     r.add_argument("--max", type=int)
     sub.add_parser("status")
+    mr = sub.add_parser("mark-replied", help="someone replied: stop all follow-ups to these addresses")
+    mr.add_argument("emails", nargs="+")
     pv = sub.add_parser("preview")
     pv.add_argument("index", type=int)
+    pv.add_argument("--step", type=int, default=0)
     a = ap.parse_args(argv)
     cfg = Config(a.config)
     if a.cmd == "enqueue":
         enqueue(cfg, C.load_json(a.drafts, []))
     elif a.cmd == "status":
         status(cfg)
+    elif a.cmd == "mark-replied":
+        today = datetime.now().date().isoformat()
+        for e in a.emails:
+            added = C.add_suppression(cfg.suppression, e, "replied (follow-ups stopped)", today)
+            print("%s %s" % ("suppressed" if added else "already listed:", C.norm_email(e)))
     elif a.cmd == "preview":
         q = C.load_json(cfg.queue, [])
         ib = cfg.inboxes[0] if cfg.inboxes else {"address": "sender@example.com"}
-        print(build_message(q[a.index], ib, cfg, datetime.now(timezone.utc)).as_string())
+        print(build_message(q[a.index], ib, cfg, datetime.now(timezone.utc), step=a.step).as_string())
     elif a.cmd == "run":
         if a.live and a.simulate:
             raise SystemExit("--simulate is dry-run only")

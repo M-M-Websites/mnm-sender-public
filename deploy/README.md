@@ -70,3 +70,17 @@ that is not ours, never touches the queue, state or send log). After reply tests
 ### Seeding / reseeding
 `python3 deploy/box_relay.py push-history` (the worker installs it on its next sync).
 `deploy/seed_disk.py` (tarball at /var/data/incoming/seed.tgz) still works as a manual fallback.
+
+## Cold-email rules + follow-ups (template v3, 2026-12-01)
+
+* Every draft must pass `sender/cold_lint.py` (subject 2-4 words lowercase; body max 90 words; one named sender in
+  first person with `{PARTNER}`; no links/LinkedIn/em dashes/price/"free"/"preview"/AI phrases; one question; easy out).
+  `box_relay.py submit` fails early on violations; the worker re-checks at `send.py enqueue` and right before every send.
+  Build compliant drafts with `python3 sender/cold_template.py leads.csv --status queued --out drafts/x.json`.
+* The signature + opt-out footer are added per inbox by `send.py` (config `footer` / `followup_footer`, personas in
+  config `personas`): `michael@` and `team@` sign as Michael Abate, `winston@` as Winston Moore.
+* Two follow-ups, same inbox + same thread (`Re: <subject>`, In-Reply-To/References), 3 and 7 business days after the first
+  email (config `followups`). They stop on any reply, opt-out or bounce: all of those land in `suppression.csv`
+  (`check_replies.py` for mail in the sending inboxes; `send.py mark-replied EMAIL` for replies that arrive in the Gmail
+  Reply-To inbox). **The box routine must run `mark-replied` for every human reply it reads in the Gmail inbox, then
+  `box_relay.py push-history`**, otherwise the worker cannot know about those replies.

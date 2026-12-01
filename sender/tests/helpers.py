@@ -8,11 +8,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-BODY = ("Hey there,\n\nWe're Michael Abate and Winston Moore, and we build professional websites for small "
-        "businesses. We came across {b} in {city}.\n\nWe've already built a full website for {b} using your "
-        "public business info. It's fully done and ready to show you, and we'd love to walk you through it on a "
-        "free 10-15 minute Zoom.\n\nWebsite: https://mnmwebsitesforyou.com\n\nWould you have 10 minutes this "
-        "week to take a look?\n\nBest,\nMichael Abate & Winston Moore, M&M Websites")
+BODY = ("Saw {b} on Nextdoor in {city}, but I couldn't find a website for you.\n\n"
+        "So my partner {{PARTNER}} and I already built a full website for {b}. It lists your services and has "
+        "your phone number to tap and call.\n\nWant me to send you the link, or show you on a quick 10-minute "
+        "call?\n\nIf it's not for you, no worries.")
 
 
 def _dump(obj, path):
@@ -32,7 +31,7 @@ def _rows(path):
 
 def item(n, state="GA", to=None, business=None):
     b = business or "Test Biz %d" % n
-    return {"to": to or "owner%d@example%d.com" % (n, n), "subject": "Website idea for %s" % b,
+    return {"to": to or "owner%d@example%d.com" % (n, n), "subject": "test biz site",
             "body": BODY.format(b=b, city="Atlanta"), "business": b, "state": state,
             "batch_date": "2026-12-14", "status": "queued", "verify_status": "ok"}
 

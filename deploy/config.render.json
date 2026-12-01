@@ -2,14 +2,10 @@
   "_comment": "Render worker config (committed; NO passwords). Copied to /var/data/config.json by deploy/worker.py. Passwords come from MNM_SMTP_PASSWORD_* env vars. live_enabled is FALSE: Michael put real sending ON HOLD 2026-12-01 (profile pics + template rewrite first). Needs true here AND env MNM_MODE=live to send.",
   "live_enabled": false,
   "mailing_address": "3379 Aztec Rd, Doraville, GA 30340",
-  "from_name": "Michael Abate & Winston Moore",
+  "from_name": "Michael Abate",
   "reply_to": "mnmwebsitesforyou@gmail.com",
-  "footer": "\n\n--\nM&M Websites · {MAILING_ADDRESS}\nNot interested? Reply \"unsubscribe\" (or just let us know) and we won't email you again.",
-  "allowed_urls": [
-    "https://mnmwebsitesforyou.com",
-    "https://www.linkedin.com/in/winston-moore-388425323/",
-    "https://www.linkedin.com/in/michael-abate-tsu/"
-  ],
+  "footer": "\n\n{SENDER_NAME}\nM&M Websites, {SENDER_TOWN}\nmnmwebsitesforyou.com\n\n{MAILING_ADDRESS}\nNot interested? Reply \"no thanks\" and I won't email you again.",
+  "allowed_urls": [],
   "smtp_host": "smtppro.zoho.com",
   "smtp_port": 587,
   "ramp": {
@@ -55,63 +51,72 @@
       "from_name": "Michael Abate",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     },
     {
       "address": "winston@getmnmwebsites.com",
       "from_name": "Winston Moore",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "winston"
     },
     {
       "address": "team@getmnmwebsites.com",
-      "from_name": "M&M Websites",
+      "from_name": "Michael at M&M Websites",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     },
     {
       "address": "michael@trymnmwebsites.com",
       "from_name": "Michael Abate",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     },
     {
       "address": "winston@trymnmwebsites.com",
       "from_name": "Winston Moore",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "winston"
     },
     {
       "address": "team@trymnmwebsites.com",
-      "from_name": "M&M Websites",
+      "from_name": "Michael at M&M Websites",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     },
     {
       "address": "michael@mnmwebsiteshq.com",
       "from_name": "Michael Abate",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     },
     {
       "address": "winston@mnmwebsiteshq.com",
       "from_name": "Winston Moore",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "winston"
     },
     {
       "address": "team@mnmwebsiteshq.com",
-      "from_name": "M&M Websites",
+      "from_name": "Michael at M&M Websites",
       "start_date": "2026-12-01",
       "auth": "app_password",
-      "enabled": true
+      "enabled": true,
+      "persona": "michael"
     }
   ],
   "imap_host": "imappro.zoho.com",
@@ -123,5 +128,32 @@
     ],
     "replies_et": "16:00",
     "sync_minutes": 5
+  },
+  "followup_footer": "\n\n{SENDER_NAME}\n\n{MAILING_ADDRESS}\nNot interested? Reply \"no thanks\" and I won't email you again.",
+  "personas": {
+    "michael": {
+      "name": "Michael Abate",
+      "first": "Michael",
+      "partner": "Winston",
+      "town": "Union City, GA"
+    },
+    "winston": {
+      "name": "Winston Moore",
+      "first": "Winston",
+      "partner": "Michael",
+      "town": "Georgia"
+    }
+  },
+  "followups": {
+    "enabled": true,
+    "steps": [
+      {
+        "after_business_days": 3
+      },
+      {
+        "after_business_days": 7
+      }
+    ],
+    "min_gap_business_days": 2
   }
 }

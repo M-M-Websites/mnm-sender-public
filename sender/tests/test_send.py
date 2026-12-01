@@ -196,7 +196,8 @@ class MessageFormat(unittest.TestCase):
             self.assertIn("michael@spare1.com", m["From"])
             body = m.get_content()
             self.assertIn("PO Box 1, Atlanta, GA 30301", body)
-            self.assertIn('Reply "unsubscribe"', body)
+            self.assertIn('Reply "no thanks" and I won\'t email you again.', body)
+            self.assertIn("Michael Abate\nM&M Websites, Union City, GA\nmnmwebsitesforyou.com", body)
             self.assertNotIn("{MAILING_ADDRESS}", body)
             self.assertEqual(m.get_content_type(), "text/plain")
         finally:

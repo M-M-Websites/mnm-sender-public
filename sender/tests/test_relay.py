@@ -51,7 +51,7 @@ class FakeRelay:
 
 def draft(n, state="GA", to=None):
     b = "Relay Biz %d" % n
-    return {"to": to or "owner%d@relay%d.com" % (n, n), "subject": "Website for %s" % b,
+    return {"to": to or "owner%d@relay%d.com" % (n, n), "subject": "relay biz site",
             "body": BODY.format(b=b, city="Atlanta"), "business": b, "state": state, "batch_date": "2026-12-01"}
 
 
@@ -181,6 +181,14 @@ class BoxMergeTests(unittest.TestCase):
         d.pop("state")
         with self.assertRaises(SystemExit):
             self.box.submit([d], "d-bad")
+        self.assertEqual(self.r.list("inbox/"), [])
+
+    def test_submit_rejects_drafts_that_break_the_cold_email_rules(self):
+        d = draft(1)
+        d["body"] = "Hey there,\n\n" + d["body"] + "\nOnly $600 \u2014 see https://x.com"
+        with self.assertRaises(SystemExit) as cm:
+            self.box.submit([d], "d-badrules")
+        self.assertIn("cold-email rules", str(cm.exception))
         self.assertEqual(self.r.list("inbox/"), [])
 
     def test_pull_merges_status_and_never_imports_internal_suppression(self):
