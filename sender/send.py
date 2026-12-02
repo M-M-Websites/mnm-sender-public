@@ -5,7 +5,8 @@ DEFAULT IS DRY-RUN. Nothing is sent unless ALL of these are true:
   * you pass --live on the command line,
   * config.json has "live_enabled": true,
   * config.json has a real "mailing_address" (not the {MAILING_ADDRESS} placeholder),
-  * the inbox has a password in the environment / secrets.env.
+  * the inbox has a password in the environment / secrets.env (live runs silently skip an enabled
+    inbox that has none yet, e.g. the Gmail inbox before its app password exists).
 
 Commands
   python3 send.py enqueue drafts.json [--no-dns]    verify + dedupe drafts into queue-v2.json
@@ -101,7 +102,7 @@ class Config:
         self.global_gap = cfg.get("global_gap_seconds", [20, 90])
         self.hours = cfg.get("business_hours", {"start": "09:00", "end": "16:30"})
         self.skip_dates = cfg.get("skip_dates", [])
-        self.daily_total_cap = int(cfg.get("daily_total_cap", 270))
+        self.daily_total_cap = int(cfg.get("daily_total_cap", 280))
         self.update_leads_csv = bool(cfg.get("update_leads_csv", False))
         self.smtp_host = cfg.get("smtp_host", "smtp.gmail.com")
         self.smtp_port = int(cfg.get("smtp_port", 587))
@@ -140,6 +141,17 @@ def secret_key(inbox):
 def get_secret(inbox, secrets):
     k = secret_key(inbox)
     return os.environ.get(k) or secrets.get(k)
+
+
+def smtp_endpoint(inbox, cfg):
+    """(host, port) for one inbox: its own smtp_host/smtp_port if set (e.g. the Gmail inbox),
+    else the global config values (the Zoho inboxes)."""
+    return (inbox.get("smtp_host") or cfg.smtp_host, int(inbox.get("smtp_port") or cfg.smtp_port))
+
+
+def imap_endpoint(inbox, cfg):
+    """(host, port) for one inbox: its own imap_host/imap_port if set, else the global config values."""
+    return (inbox.get("imap_host") or cfg.imap_host, int(inbox.get("imap_port") or cfg.imap_port))
 
 
 # --------------------------------------------------------------------------- #
@@ -220,13 +232,17 @@ class SmtpTransport:
     def __init__(self, cfg, secrets):
         self.cfg, self.secrets = cfg, secrets
 
+    def has_credential(self, inbox):
+        return bool(get_secret(inbox, self.secrets))
+
     def send(self, inbox, msg):
         auth = inbox.get("auth", "app_password")
         secret = get_secret(inbox, self.secrets)
         if not secret:
             raise PermissionError("no credential for %s (set %s)" % (inbox["address"], secret_key(inbox)))
         ctx = ssl.create_default_context()
-        with smtplib.SMTP(self.cfg.smtp_host, self.cfg.smtp_port, timeout=60) as s:
+        host, port = smtp_endpoint(inbox, self.cfg)
+        with smtplib.SMTP(host, port, timeout=60) as s:
             s.ehlo()
             s.starttls(context=ctx)
             s.ehlo()
@@ -303,6 +319,16 @@ class Sender:
     def total_sent_today(self):
         return self.state["days"].get(self._today().isoformat(), 0)
 
+    def can_send_from(self, inbox):
+        """Live with the real SMTP transport: an enabled inbox with no credential yet (env var or
+        secrets.env) is silently skipped, so e.g. the Gmail inbox stays inert until its app password
+        exists and starts by itself once it does. Not an error and nothing is disabled. Dry-run and
+        injected test transports are unaffected. A WRONG password still goes through send_one's
+        auth-failure path (inbox disabled for the run)."""
+        if self.mode == "live" and isinstance(self.transport, SmtpTransport):
+            return self.transport.has_credential(inbox)
+        return True
+
     def pick_inbox(self, only=None):
         """Least-used inbox that is under its cap and not cooling down; `only` pins one address
         (a draft's optional "from")."""
@@ -313,6 +339,8 @@ class Sender:
             if only and a.lower() != only.lower():
                 continue
             if a in self.disabled:
+                continue
+            if not self.can_send_from(ib):
                 continue
             st = self._inbox_state(a, today.isoformat())
             if st["sent_today"] >= self.inbox_cap(ib, today):

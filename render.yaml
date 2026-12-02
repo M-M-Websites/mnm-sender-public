@@ -2,25 +2,14 @@
 # Creates ONE background worker (paid, 0.5 CPU / 512 MB = $7/mo) + a 1 GB disk ($0.25/mo).
 # Passwords are NOT in this file: each MNM_SMTP_PASSWORD_* is sync:false and is filled in later by
 # deploy/push_env_to_render.py (never typed into chat). MNM_MODE stays dry-run until go-live.
-#
-# Public-repo deploy (no GitHub App sign-in needed):
-#   Dashboard > New > Blueprint > Public Git Repository
-#   URL: https://github.com/M-M-Websites/mnm-sender-public
-#   Branch: main   Blueprint Path: render.yaml (repo root)
-#   If the form requires values for the 9 sync:false keys, type the literal word placeholder.
-#   A Public Git Repository URL deploy cannot auto-deploy (no provider webhook). Leave
-#   autoDeployTrigger: off and use Manual Deploy (or push_env_to_render.py --deploy) after changes.
-# Alternative without a Blueprint: New > Background Worker > Public Git Repository, same URL,
-#   then set runtime python, region Ohio, plan 0.5c-512mb, build/start commands and disk as below.
 services:
   - type: worker
     name: mnm-sender
     runtime: python
     region: ohio
     plan: 0.5c-512mb
-    repo: https://github.com/M-M-Websites/mnm-sender-public
     branch: main
-    autoDeployTrigger: off
+    autoDeployTrigger: commit
     buildCommand: pip install -r requirements.txt
     startCommand: python deploy/worker.py
     disk:
@@ -51,4 +40,8 @@ services:
       - key: MNM_SMTP_PASSWORD_WINSTON_MNMWEBSITESHQ_COM
         sync: false
       - key: MNM_SMTP_PASSWORD_TEAM_MNMWEBSITESHQ_COM
+        sync: false
+      # 10th inbox: the business Gmail (Google app password, smtp.gmail.com / imap.gmail.com). Until this
+      # has a value the sender simply skips that inbox; the 9 Zoho inboxes are unaffected.
+      - key: MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM
         sync: false

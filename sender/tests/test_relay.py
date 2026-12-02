@@ -320,14 +320,15 @@ class BoxFollowupTests(unittest.TestCase):
         from datetime import date
         cfg = os.path.join(DEPLOY, "config.render.json")
         # A sent thread on 12/01 would have been "due" on 12/04; follow-ups are gone, so due is always 0
-        # and that slot stays available for a new lead. 12/04 is 3 business days after start: 9 * 8 = 72.
+        # and that slot stays available for a new lead. 12/04 is 3 business days after the Zoho start: 9 * 8 = 72,
+        # plus the Gmail inbox (started 12/02, 2 business days in, still 5) = 77.
         res = self.box.capacity(date(2026, 12, 4), cfg)
         self.assertEqual(res["followups_due_not_yet_sent"], 0)
-        self.assertEqual(res["total_cap"], 72)
+        self.assertEqual(res["total_cap"], 77)
         self.assertEqual(res["sent_today_by_new_sender"], 0)
-        self.assertEqual(res["new_lead_slots_left_today"], 72)
+        self.assertEqual(res["new_lead_slots_left_today"], 77)
         self.assertEqual(res["already_submitted_waiting"], 1)
-        self.assertEqual(res["find_this_many_new_leads"], 71)
+        self.assertEqual(res["find_this_many_new_leads"], 76)
         day0 = self.box.capacity(date(2026, 12, 1), cfg)
         self.assertEqual(day0["followups_due_not_yet_sent"], 0)
         self.assertEqual(day0["total_cap"], 45)

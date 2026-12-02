@@ -7,7 +7,8 @@ Status (2026-12-01): domains, DNS (MX, SPF, DKIM `zmail`, DMARC), Zoho Mail Lite
 been sent from the new inboxes. The Google Workspace sections further down are the OLD plan, kept for reference only
 (sections 1-4 do not apply; sections 5-8 still apply with the Zoho values below).
 
-Inboxes: michael@, winston@, team@ at getmnmwebsites.com, trymnmwebsites.com, mnmwebsiteshq.com.
+Inboxes: michael@, winston@, team@ at getmnmwebsites.com, trymnmwebsites.com, mnmwebsiteshq.com, plus (since 2026-12-02,
+Michael's request) the business Gmail mnmwebsitesforyou@gmail.com as the 10th sending inbox (see "Gmail inbox (10th sender)" below).
 Display names: Michael Abate, Winston Moore, M&M Websites (set per inbox via `from_name` in config.json).
 Passwords: `secrets.env` (chmod 600, keys `MNM_SMTP_PASSWORD_<ADDR>`, the address upper-cased with non-alphanumerics as `_`).
 That file is the ONLY copy; a backup is in `../secrets-backup/secrets.env.bak` (chmod 600). Never print, log, move or overwrite either.
@@ -20,6 +21,7 @@ That file is the ONLY copy; a backup is in `../secrets-backup/secrets.env.bak` (
 | login | the full address + the password from secrets.env (`auth: app_password`) |
 | start_date | `2026-12-02` for all 9 inboxes (ramp built in: **5**/day/inbox for the first 3 business days, +3 every 3 business days, max 30). Gentler than the original 10, for brand-new domains. |
 | reply_to | mnmwebsitesforyou@gmail.com (unchanged) |
+| per-inbox overrides | an inbox may set its own `smtp_host`/`smtp_port`/`imap_host`/`imap_port` (else the global values above). Only the Gmail inbox does: `smtp.gmail.com` / `587`, `imap.gmail.com` / `993`. |
 | live_enabled | `false` until Michael OKs go-live |
 | mailing_address | `3379 Aztec Rd, Doraville, GA 30340` (set 2026-12-01; was the v1 address Michael confirmed for this step) |
 
@@ -146,7 +148,9 @@ as the recovery/contact email, never the personal Gmail.
 | 18–20 | 23 | 207 |
 | 21–23 | 26 | 234 |
 | 24–26 | 29 | 261 |
-| 27+ | 30 | 270 (also `daily_total_cap`) |
+| 27+ | 30 | 270 (+10 from the Gmail inbox = 280, the `daily_total_cap`) |
+
+The Gmail inbox follows the same ramp from its own `start_date` (2026-12-02) but `"max_per_day": 10` caps it at 10/day.
 
 Pause the ramp (set `max_per_day` on an inbox, or `enabled: false`) if hard bounces go over ~3% or
 Postmaster Tools shows spam rate above 0.1%. Never swap in new domains to dodge a block.
@@ -165,7 +169,7 @@ python3 -m unittest discover -s tests               # 50 tests, no network, no e
 ```
 Sending rules enforced on every single send: recipient's local weekday 9:00–16:30 (every time zone in
 their state; holidays in `skip_dates`), 3–9 min between sends per inbox and 20–90 s between any two sends,
-per-inbox ramp caps, 270/day total, suppression.csv re-read before each send, nobody already in
+per-inbox ramp caps, 280/day total, suppression.csv re-read before each send, nobody already in
 leads.csv / queue.json / send-log.csv (by email or business name), no "preview"/price/mockup/extra links,
 footer + List-Unsubscribe + Reply-To added. A lock file stops two runs overlapping.
 
@@ -182,9 +186,29 @@ Scheduling (after Michael OKs the switch-over): one cron line on the box, e.g.
 
 ## Risks to know
 - Google Workspace's policy bans unsolicited bulk mail; this setup lowers the risk (low volume per inbox,
-  opt-outs honored, real address) but doesn't remove it. Worst case is losing the spare domains/inboxes,
-  not mnmwebsitesforyou@gmail.com.
+  opt-outs honored, real address) but doesn't remove it. For the 9 Zoho inboxes the worst case is losing the spare
+  domains/inboxes. Since 2026-12-02 mnmwebsitesforyou@gmail.com also sends cold email (max 10/day): spam complaints
+  there would hit the main business account itself (Stripe, Cloudflare, Search Console and client mail live there).
+  If its bounces or complaints rise, set `"enabled": false` on that inbox first.
 - No paid warm-up network; the slow ramp replaces it.
 - The free verifier catches bad syntax, typos and dead domains, not dead mailboxes on live domains
   (e.g. a domain can pass MX yet bounce). The SMTP probe (`--smtp-probe`) can catch some, but port 25
   is usually blocked and Gmail/Outlook accept every RCPT anyway, so it's off by default.
+
+## Gmail inbox (10th sender)
+
+Added 2026-12-02 (Michael: "make sure that emails also send from our main gmail account, so its 10 in total").
+mnmwebsitesforyou@gmail.com sends through `smtp.gmail.com:587` (STARTTLS) and is read through `imap.gmail.com:993`
+with a Google **app password** (`auth: app_password`), signs as Michael Abate (persona `michael`), max 10/day.
+
+1. 2-Step Verification must be on for mnmwebsitesforyou@gmail.com (Google Account > Security > 2-Step Verification).
+2. Google Account > Security > 2-Step Verification > App passwords > name it `mnm-sender` > create; store it without spaces.
+3. `secrets.env` key: `MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM` (Render env var of the same name).
+4. Push just that key: `python3 deploy/push_env_to_render.py --service-id srv-dc7ibn17lnhs73a9uojg --only MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM --deploy`
+5. Verify: `python3 deploy/check_logins.py` on the worker, then
+   `python3 deploy/box_relay.py cmd smoke_test --arg to=<one of our Zoho inboxes> --arg only=mnmwebsitesforyou@gmail.com`.
+
+Until the password exists, live runs simply skip this inbox (no error; the 9 Zoho inboxes are unchanged). Its
+`"imap_scope": "ours_only"` makes `check_replies.py` ignore everything in that mailbox except DSN bounces for addresses
+we emailed, replies threaded to our sent Message-IDs, and List-Unsubscribe "unsubscribe" mails from people we emailed.
+Full details: `deploy/README.md`, section "Gmail inbox (10th sender)".

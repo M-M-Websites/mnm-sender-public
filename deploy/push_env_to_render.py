@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Copy the 9 MNM_SMTP_PASSWORD_* values from a local secrets.env into a Render service's
-environment variables, without ever printing a value.
+"""Copy the MNM_SMTP_PASSWORD_* values (one per enabled inbox in deploy/config.render.json: 9 Zoho + the
+Gmail inbox = 10) from a local secrets.env into a Render service's environment variables, without ever
+printing a value.
 
     python3 deploy/push_env_to_render.py --service-id srv-XXXXXXXX [--deploy] [--dry-run]
+        [--only MNM_SMTP_PASSWORD_<ADDR>]   (repeatable: push just these keys, leave the others alone)
         [--key-file /workspace/mnm-outreach/secrets-backup/render_api_key]
         [--secrets  /workspace/mnm-outreach/sender/secrets.env]
+        [--config   deploy/config.render.json]   (only used to know which keys to expect)
 
 How it works
   * Reads the Render API key from --key-file (refuses to run if the file is group/world readable).
-  * Reads secrets.env and keeps ONLY keys that start with MNM_SMTP_PASSWORD_.
+  * Reads secrets.env and keeps ONLY keys that start with MNM_SMTP_PASSWORD_ (with --only: only those keys;
+    a requested key that is missing from secrets.env is an error and nothing is pushed).
+  * Warns (names only) when the keys found differ from the enabled inboxes in the config.
   * For each key: PUT https://api.render.com/v1/services/<id>/env-vars/<KEY>  body {"value": ...}.
     That endpoint touches only that one variable (no other env var is changed or removed).
   * Output is `KEY ok` / `KEY FAIL (HTTP <status>)` only. Response bodies are never printed or logged
@@ -19,6 +24,7 @@ How it works
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -29,6 +35,26 @@ API = "https://api.render.com/v1"
 PREFIX = "MNM_SMTP_PASSWORD_"
 DEFAULT_KEY_FILE = "/workspace/mnm-outreach/secrets-backup/render_api_key"
 DEFAULT_SECRETS = "/workspace/mnm-outreach/sender/secrets.env"
+DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.render.json")
+
+
+def expected_keys(cfg):
+    """MNM_SMTP_PASSWORD_* key names for every enabled inbox (same rule as send.secret_key)."""
+    return sorted(ib.get("password_env") or (PREFIX + re.sub(r"[^A-Z0-9]", "_", ib["address"].upper()))
+                  for ib in cfg.get("inboxes", []) if ib.get("enabled", True))
+
+
+def select_keys(pw_vars, only):
+    """Restrict to --only keys. Raises SystemExit (names only) if a requested key is not in secrets.env."""
+    if not only:
+        return pw_vars
+    bad = [k for k in only if not k.startswith(PREFIX)]
+    if bad:
+        raise SystemExit("--only takes %s* key names, got: %s" % (PREFIX, ", ".join(bad)))
+    missing = [k for k in only if k not in pw_vars]
+    if missing:
+        raise SystemExit("not in secrets.env (or empty): %s - nothing pushed" % ", ".join(missing))
+    return {k: pw_vars[k] for k in only}
 
 
 def read_api_key(path):
@@ -93,12 +119,26 @@ def main(argv=None):
     ap.add_argument("--secrets", default=DEFAULT_SECRETS)
     ap.add_argument("--deploy", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--only", action="append", default=[], metavar="KEY",
+                    help="push only this MNM_SMTP_PASSWORD_* key (repeatable); other env vars are not touched")
+    ap.add_argument("--config", default=DEFAULT_CONFIG, help="config used only to list the expected keys")
     a = ap.parse_args(argv)
     if not a.service_id.startswith("srv-"):
         raise SystemExit("service id should look like srv-xxxxxxxx")
     pw = read_pw_vars(a.secrets)
-    if len(pw) != 9:
-        print("warning: expected 9 %s* keys, found %d" % (PREFIX, len(pw)))
+    try:
+        with open(a.config, encoding="utf-8") as fh:
+            want = expected_keys(json.load(fh))
+    except (OSError, ValueError):
+        want = []
+    if not a.only:
+        if want and sorted(pw) != want:
+            print("warning: expected %d %s* keys (enabled inboxes in %s), found %d; missing: %s" % (
+                len(want), PREFIX, os.path.basename(a.config), len(pw),
+                ", ".join(k for k in want if k not in pw) or "-"))
+        elif not want and len(pw) < 10:
+            print("warning: expected at least 10 %s* keys, found %d" % (PREFIX, len(pw)))
+    pw = select_keys(pw, a.only)
     if a.dry_run:
         for k in sorted(pw):
             print("would set %s (value hidden)" % k)

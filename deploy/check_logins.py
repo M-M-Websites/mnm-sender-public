@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Login-only check for every enabled inbox: SMTP (587 STARTTLS AUTH) and IMAP (993 SSL LOGIN).
+Each inbox uses its own smtp_host/smtp_port/imap_host/imap_port when set (the Gmail inbox), else the global ones (Zoho).
 
     python3 deploy/check_logins.py [--config /var/data/config.json] [--secrets /path/secrets.env]
 
@@ -36,6 +37,18 @@ def load_secrets(path):
                     k, v = line.split("=", 1)
                     out[k.strip()] = v.strip().strip('"').strip("'")
     return out
+
+
+DEFAULT_ENDPOINTS = {"smtp": ("smtppro.zoho.com", 587), "imap": ("imappro.zoho.com", 993)}
+
+
+def endpoint(inbox, cfg, proto):
+    """(host, port) for proto 'smtp'/'imap': the inbox's own <proto>_host/<proto>_port (e.g. the Gmail
+    inbox: smtp.gmail.com / imap.gmail.com), else the global config values, else the Zoho defaults."""
+    dh, dp = DEFAULT_ENDPOINTS[proto]
+    host = inbox.get(proto + "_host") or cfg.get(proto + "_host") or dh
+    port = int(inbox.get(proto + "_port") or cfg.get(proto + "_port") or dp)
+    return host, port
 
 
 def fail_label(e):
@@ -79,8 +92,8 @@ def run(cfg, secrets, smtp_cls=smtplib.SMTP, imap_cls=imaplib.IMAP4_SSL, out=pri
             out("%-30s smtp=FAIL(no credential) imap=FAIL(no credential)" % ib["address"])
             all_ok = False
             continue
-        s = check_smtp(cfg.get("smtp_host", "smtppro.zoho.com"), int(cfg.get("smtp_port", 587)), ib["address"], pw, smtp_cls)
-        i = check_imap(cfg.get("imap_host", "imappro.zoho.com"), int(cfg.get("imap_port", 993)), ib["address"], pw, imap_cls)
+        s = check_smtp(*endpoint(ib, cfg, "smtp"), ib["address"], pw, smtp_cls)
+        i = check_imap(*endpoint(ib, cfg, "imap"), ib["address"], pw, imap_cls)
         out("%-30s smtp=%s imap=%s" % (ib["address"], s, i))
         all_ok = all_ok and s == "ok" and i == "ok"
         if pause:

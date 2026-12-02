@@ -70,7 +70,7 @@ def main(argv=None):
             res = "FAIL(%s)" % type(e).__name__
         print("%-30s -> %-55s %s  %s" % (ib["address"], to, res, msg["Message-ID"]), flush=True)
         time.sleep(a.pause)
-    print("smoke: %d/%d accepted by Zoho" % (ok, len(jobs)))
+    print("smoke: %d/%d accepted by the SMTP server (Zoho or Gmail)" % (ok, len(jobs)))
     return 0 if ok_main == len(inboxes) else 1
 
 

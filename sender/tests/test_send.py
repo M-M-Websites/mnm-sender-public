@@ -89,7 +89,7 @@ class CapsAndGaps(unittest.TestCase):
         self.sb = Sandbox(n_inboxes=9, start_date="2026-10-01", queue=[item(i) for i in range(400)])
         s = make(self.sb)
         n = s.run(idle_exit_after=timedelta(hours=12))
-        self.assertEqual(n, 270)  # 9 x 30, also the daily_total_cap
+        self.assertEqual(n, 270)  # 9 x 30 (daily_total_cap is 280 = 9 x 30 + the Gmail inbox's 10)
 
     def test_gap_3_to_9_minutes_per_inbox(self):
         self.sb = Sandbox(n_inboxes=1, queue=[item(i) for i in range(10)])

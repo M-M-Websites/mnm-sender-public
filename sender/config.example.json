@@ -36,7 +36,7 @@
     "2026-12-31",
     "2027-01-01"
   ],
-  "daily_total_cap": 270,
+  "daily_total_cap": 280,
   "update_leads_csv": false,
   "paths": {
     "suppression_csv": "../suppression.csv",
@@ -110,6 +110,20 @@
       "auth": "app_password",
       "enabled": true,
       "persona": "michael"
+    },
+    {
+      "address": "mnmwebsitesforyou@gmail.com",
+      "from_name": "Michael Abate",
+      "start_date": "2026-12-14",
+      "auth": "app_password",
+      "enabled": true,
+      "persona": "michael",
+      "smtp_host": "smtp.gmail.com",
+      "smtp_port": 587,
+      "imap_host": "imap.gmail.com",
+      "imap_port": 993,
+      "max_per_day": 10,
+      "imap_scope": "ours_only"
     }
   ],
   "personas": {

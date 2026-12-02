@@ -242,7 +242,7 @@ class Box:
             r = dict(ramp)
             r["max"] = min(r["max"], int(ib.get("max_per_day", r["max"])))
             caps[ib["address"]] = 0 if today < start else C.ramp_cap(start, today, r)
-        total_cap = min(sum(caps.values()), int(cfg.get("daily_total_cap", 270)))
+        total_cap = min(sum(caps.values()), int(cfg.get("daily_total_cap", 280)))
         inboxes = set(caps)
         sent_today = pending = 0
         q = C.load_json(self.queue, [])

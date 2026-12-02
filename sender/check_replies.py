@@ -7,7 +7,8 @@
     python3 check_replies.py --eml a.eml   # classify local .eml files (no IMAP), for testing
 
 What it does
-  * Logs in to every enabled inbox in config.json over IMAPS (imap_host/imap_port from config.json; default imap.gmail.com:993)
+  * Logs in to every enabled inbox in config.json over IMAPS (the inbox's own imap_host/imap_port if set,
+    else the global imap_host/imap_port from config.json; default imap.gmail.com:993)
     with the same app password send.py uses, and fetches with BODY.PEEK so nothing
     is marked read, moved or deleted.
   * Hard bounces (DSN status 5.x.x) and opt-outs -> appended to ../suppression.csv
@@ -15,9 +16,12 @@ What it does
   * Interested replies and other human replies are listed in replies-report.md for
     Michael. No reply is ever sent.
   * Message-IDs already processed are remembered in replies-state.json.
-Most human replies go to mnmwebsitesforyou@gmail.com (Reply-To), which the existing
-3 PM CT routine already reads; this checker covers what lands in the sending inboxes
-(bounces, List-Unsubscribe mails, people who reply to the From address).
+Most human replies go to mnmwebsitesforyou@gmail.com (Reply-To). That Gmail inbox is also the 10th
+sending inbox (its own imap_host imap.gmail.com) and holds all other business mail, so it has
+"imap_scope": "ours_only": only headers are peeked first, and the only mail kept is (a) DSN bounces
+for an address in our send log, (b) messages threaded (In-Reply-To/References) to a Message-ID in
+our send log, (c) "unsubscribe" List-Unsubscribe mails from an address we emailed. Everything else
+there is ignored (never suppressed, never reported, body never downloaded).
 """
 import argparse
 import email
@@ -31,7 +35,7 @@ from email.utils import parseaddr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mnm_common as C  # noqa: E402
-from send import Config, get_secret, load_secrets  # noqa: E402
+from send import Config, get_secret, imap_endpoint, load_secrets  # noqa: E402
 
 OPT_OUT_RE = re.compile(
     r"\b(unsubscribe|remove me|take me off|opt[ -]?out|stop emailing|stop e-mailing|do not (?:email|contact)|"
@@ -132,6 +136,50 @@ def classify(msg, our_sent=None):
     return {"kind": "reply", "email": frm, "detail": body[:200].replace("\n", " ")}
 
 
+# --------------------------------------------------------------------------- #
+# imap_scope "ours_only" (the business Gmail inbox: it also holds Stripe, Cloudflare, Search Console,
+# client mail ...). Only mail provably about OUR cold emails is kept; everything else is "ignore".
+# --------------------------------------------------------------------------- #
+DSN_SUBJECT_RE = re.compile(r"(delivery status notification|undeliver|returned mail|delivery has failed|"
+                            r"mail delivery failed)", re.I)
+IGNORE_SCOPE = {"kind": "ignore", "email": "", "detail": "not about our cold emails (imap_scope ours_only)"}
+
+
+def thread_refs(msg):
+    return ((msg.get("In-Reply-To") or "") + " " + (msg.get("References") or "")).split()
+
+
+def ours_only_candidate(msg, our_sent, sent_by_mid):
+    """Header-only pre-filter, so the full body of unrelated mail is never downloaded.
+    True for: a reply threaded to one of our Message-IDs, anything that looks like a DSN bounce,
+    or a List-Unsubscribe mail ("unsubscribe" subject) from an address we emailed."""
+    if any(r in sent_by_mid for r in thread_refs(msg)):
+        return True
+    frm = parseaddr(msg.get("From", ""))[1].lower()
+    subj = msg.get("Subject", "") or ""
+    if re.match(r"(mailer-daemon|postmaster)@", frm) or DSN_SUBJECT_RE.search(subj):
+        return True
+    if (msg.get("Content-Type") or "").lower().startswith("multipart/report"):
+        return True
+    return subj.strip().lower() == "unsubscribe" and C.norm_email(frm) in our_sent
+
+
+def scope_ours_only(msg, result, our_sent, sent_by_mid):
+    """Keep `result` only if the message is about a cold email we sent:
+      (a) a DSN bounce whose recipient is an address in our send log,
+      (b) a message whose In-Reply-To/References match a Message-ID in our send log,
+      (c) a List-Unsubscribe mail (subject "unsubscribe", no thread headers) from an address we emailed.
+    Anything else becomes kind "ignore" (never suppressed, never reported)."""
+    if result["kind"] in ("hard_bounce", "soft_bounce"):
+        return result if C.norm_email(result["email"]) in our_sent else dict(IGNORE_SCOPE)
+    if any(r in sent_by_mid for r in thread_refs(msg)):
+        return result
+    if result["kind"] == "opt_out" and (msg.get("Subject", "") or "").strip().lower() == "unsubscribe" \
+            and C.norm_email(result["email"]) in our_sent:
+        return result
+    return dict(IGNORE_SCOPE)
+
+
 def apply_results(results, suppression_path, today, dry_run=False):
     """Write hard/permanent bounces + opt-outs to suppression.csv (permanent do-not-email list). Soft bounces are not added. Returns count added."""
     added = 0
@@ -183,7 +231,11 @@ def write_report(path, results, today):
     return "\n".join(lines)
 
 
-def fetch_inbox(inbox, secret, days, seen, imap_host="imap.gmail.com", imap_cls=imaplib.IMAP4_SSL, imap_port=993):
+def fetch_inbox(inbox, secret, days, seen, imap_host="imap.gmail.com", imap_cls=imaplib.IMAP4_SSL, imap_port=993,
+                header_filter=None):
+    """Read-only fetch (select readonly + BODY.PEEK: nothing is marked read, moved or deleted).
+    With `header_filter` (a callable taking the parsed headers), headers are peeked first and the full
+    message is only fetched when the filter returns True; unrelated mail is never downloaded or remembered."""
     since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
     msgs = []
     M = imap_cls(imap_host, imap_port)
@@ -192,6 +244,14 @@ def fetch_inbox(inbox, secret, days, seen, imap_host="imap.gmail.com", imap_cls=
         M.select("INBOX", readonly=True)
         typ, data = M.search(None, "SINCE", since)
         for num in (data[0].split() if data and data[0] else []):
+            if header_filter is not None:
+                typ, h = M.fetch(num, "(BODY.PEEK[HEADER])")
+                rawh = next((x[1] for x in h if isinstance(x, tuple)), None)
+                if not rawh:
+                    continue
+                hm = email.message_from_bytes(rawh, policy=policy.default)
+                if (hm.get("Message-ID", "") or "") in seen or not header_filter(hm):
+                    continue
             typ, d = M.fetch(num, "(BODY.PEEK[])")
             raw = next((x[1] for x in d if isinstance(x, tuple)), None)
             if not raw:
@@ -207,6 +267,27 @@ def fetch_inbox(inbox, secret, days, seen, imap_host="imap.gmail.com", imap_cls=
         except Exception:
             pass
     return msgs
+
+
+def check_inbox(ib, secret, days, seen, cfg, our_sent, sent_by_mid, imap_cls=imaplib.IMAP4_SSL):
+    """Fetch + classify one inbox. Returns a list of result dicts and adds processed Message-IDs to `seen`.
+    Endpoint = the inbox's own imap_host/imap_port if set, else the global config values.
+    "imap_scope": "ours_only" keeps only mail about our cold emails (see scope_ours_only)."""
+    host, port = imap_endpoint(ib, cfg)
+    ours_only = (ib.get("imap_scope") or "").lower() == "ours_only"
+    hf = (lambda hm: ours_only_candidate(hm, our_sent, sent_by_mid)) if ours_only else None
+    results = []
+    for mid, m in fetch_inbox(ib, secret, days, seen, imap_host=host, imap_port=port, imap_cls=imap_cls,
+                              header_filter=hf):
+        r = classify(m, our_sent)
+        if ours_only:
+            r = scope_ours_only(m, r, our_sent, sent_by_mid)
+        refs = thread_refs(m)
+        r["thread_to"] = next((sent_by_mid[x] for x in refs if x in sent_by_mid), "")
+        r["inbox"] = ib["address"]
+        results.append(r)
+        seen.add(mid)
+    return results
 
 
 def main(argv=None):
@@ -242,13 +323,7 @@ def main(argv=None):
                 print("skip %s: no credential" % ib["address"])
                 continue
             try:
-                for mid, m in fetch_inbox(ib, sec, a.days, seen, imap_host=cfg.imap_host, imap_port=cfg.imap_port):
-                    r = classify(m, our_sent)
-                    refs = ((m.get("In-Reply-To") or "") + " " + (m.get("References") or "")).split()
-                    r["thread_to"] = next((sent_by_mid[x] for x in refs if x in sent_by_mid), "")
-                    r["inbox"] = ib["address"]
-                    results.append(r)
-                    seen.add(mid)
+                results += check_inbox(ib, sec, a.days, seen, cfg, our_sent, sent_by_mid)
             except Exception as e:
                 print("ERROR %s: %s" % (ib["address"], type(e).__name__))
     n = apply_results(results, cfg.suppression, today, dry_run=a.dry_run)

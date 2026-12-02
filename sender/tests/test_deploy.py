@@ -279,7 +279,8 @@ class Blueprint(unittest.TestCase):
 
     def test_every_password_key_is_declared_sync_false_without_a_value(self):
         want = ["MNM_SMTP_PASSWORD_" + re.sub(r"[^A-Z0-9]", "_", i["address"].upper()) for i in self.cfg["inboxes"]]
-        self.assertEqual(len(want), 9)
+        self.assertEqual(len(want), 10)  # 9 Zoho inboxes + the business Gmail (2026-12-02)
+        self.assertIn("MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM", want)
         for k in want:
             self.assertRegex(self.yaml, r"- key: %s\n\s+sync: false\n" % k)
         # no password env var has a hard-coded value
@@ -297,7 +298,7 @@ class Blueprint(unittest.TestCase):
         self.assertIsInstance(self.cfg["live_enabled"], bool)
         if self.cfg["live_enabled"]:
             self.assertTrue(self.cfg["mailing_address"].strip())
-            self.assertLessEqual(self.cfg["daily_total_cap"], 270)
+            self.assertLessEqual(self.cfg["daily_total_cap"], 280)  # 9 Zoho x 30 + Gmail x 10 (was 270 for 9)
             self.assertTrue(all(i["start_date"] >= "2026-12-01" for i in self.cfg["inboxes"]))
         self.assertEqual(self.cfg["ramp"]["start"], 5)
         self.assertNotIn("{MAILING_ADDRESS}", self.cfg["mailing_address"])
