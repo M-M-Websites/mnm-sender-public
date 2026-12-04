@@ -100,10 +100,19 @@ def replies_due(now_et, cfg, wstate):
             and wstate.get("replies_done") != today and wstate.get("replies_tries_" + today, 0) < 3)
 
 
+GMAIL_CRED_KEYS = ("MNM_GMAIL_CLIENT_ID", "MNM_GMAIL_CLIENT_SECRET", "MNM_GMAIL_REFRESH_TOKEN")  # = sender/gmail_api.py
+
+
 def count_creds(cfg):
+    """How many enabled inboxes have their credential in the environment (a COUNT only, never values).
+    SMTP inbox: its MNM_SMTP_PASSWORD_<ADDR>. Gmail API inbox: all three MNM_GMAIL_* values."""
     n = 0
     for ib in cfg.get("inboxes", []):
         if not ib.get("enabled", True):
+            continue
+        if (ib.get("transport") or "smtp").strip().lower() == "gmail_api":
+            if all(os.environ.get(k) for k in GMAIL_CRED_KEYS):
+                n += 1
             continue
         key = ib.get("password_env") or ("MNM_SMTP_PASSWORD_" + "".join(
             c if c.isalnum() else "_" for c in ib["address"].upper()))

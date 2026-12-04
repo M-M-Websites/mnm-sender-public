@@ -278,13 +278,20 @@ class Blueprint(unittest.TestCase):
             self.cfg = json.load(fh)
 
     def test_every_password_key_is_declared_sync_false_without_a_value(self):
-        want = ["MNM_SMTP_PASSWORD_" + re.sub(r"[^A-Z0-9]", "_", i["address"].upper()) for i in self.cfg["inboxes"]]
-        self.assertEqual(len(want), 10)  # 9 Zoho inboxes + the business Gmail (2026-12-02)
-        self.assertIn("MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM", want)
+        # 2026-12-03: the business Gmail moved from an SMTP app password to the Gmail API (OAuth), so the expected
+        # keys are 9 Zoho SMTP passwords + the 3 MNM_GMAIL_* OAuth values (was 10 SMTP passwords).
+        smtp = [i for i in self.cfg["inboxes"] if (i.get("transport") or "smtp") == "smtp"]
+        want = ["MNM_SMTP_PASSWORD_" + re.sub(r"[^A-Z0-9]", "_", i["address"].upper()) for i in smtp]
+        self.assertEqual(len(want), 9)
+        self.assertEqual([i["address"] for i in self.cfg["inboxes"] if i not in smtp], ["mnmwebsitesforyou@gmail.com"])
+        want += ["MNM_GMAIL_CLIENT_ID", "MNM_GMAIL_CLIENT_SECRET", "MNM_GMAIL_REFRESH_TOKEN"]
+        self.assertEqual(len(want), 12)
         for k in want:
             self.assertRegex(self.yaml, r"- key: %s\n\s+sync: false\n" % k)
-        # no password env var has a hard-coded value
+        self.assertNotIn("MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM", self.yaml)  # obsolete, never had a value
+        # no password / OAuth env var has a hard-coded value
         self.assertIsNone(re.search(r"MNM_SMTP_PASSWORD_\w+\n\s+value:", self.yaml))
+        self.assertIsNone(re.search(r"MNM_GMAIL_\w+\n\s+value:", self.yaml))
 
     def test_service_shape(self):
         for s in ("type: worker", "runtime: python", "plan: 0.5c-512mb", "mountPath: /var/data", "sizeGB: 1",

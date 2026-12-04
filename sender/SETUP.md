@@ -8,7 +8,8 @@ been sent from the new inboxes. The Google Workspace sections further down are t
 (sections 1-4 do not apply; sections 5-8 still apply with the Zoho values below).
 
 Inboxes: michael@, winston@, team@ at getmnmwebsites.com, trymnmwebsites.com, mnmwebsiteshq.com, plus (since 2026-12-02,
-Michael's request) the business Gmail mnmwebsitesforyou@gmail.com as the 10th sending inbox (see "Gmail inbox (10th sender)" below).
+Michael's request) the business Gmail mnmwebsitesforyou@gmail.com as the 10th sending inbox, sending through the Gmail
+API with OAuth (see "Gmail inbox (10th sender)" below; its secrets.env keys are the three `MNM_GMAIL_*` values).
 Display names: Michael Abate, Winston Moore, M&M Websites (set per inbox via `from_name` in config.json).
 Passwords: `secrets.env` (chmod 600, keys `MNM_SMTP_PASSWORD_<ADDR>`, the address upper-cased with non-alphanumerics as `_`).
 That file is the ONLY copy; a backup is in `../secrets-backup/secrets.env.bak` (chmod 600). Never print, log, move or overwrite either.
@@ -21,7 +22,7 @@ That file is the ONLY copy; a backup is in `../secrets-backup/secrets.env.bak` (
 | login | the full address + the password from secrets.env (`auth: app_password`) |
 | start_date | `2026-12-02` for all 9 inboxes (ramp built in: **5**/day/inbox for the first 3 business days, +3 every 3 business days, max 30). Gentler than the original 10, for brand-new domains. |
 | reply_to | mnmwebsitesforyou@gmail.com (unchanged) |
-| per-inbox overrides | an inbox may set its own `smtp_host`/`smtp_port`/`imap_host`/`imap_port` (else the global values above). Only the Gmail inbox does: `smtp.gmail.com` / `587`, `imap.gmail.com` / `993`. |
+| per-inbox overrides | an inbox may set its own `smtp_host`/`smtp_port`/`imap_host`/`imap_port` (else the global values above). No real inbox uses them now: the Gmail inbox uses `"transport": "gmail_api"` (Gmail API + OAuth, no SMTP/IMAP). |
 | live_enabled | `false` until Michael OKs go-live |
 | mailing_address | `3379 Aztec Rd, Doraville, GA 30340` (set 2026-12-01; was the v1 address Michael confirmed for this step) |
 
@@ -198,17 +199,25 @@ Scheduling (after Michael OKs the switch-over): one cron line on the box, e.g.
 ## Gmail inbox (10th sender)
 
 Added 2026-12-02 (Michael: "make sure that emails also send from our main gmail account, so its 10 in total").
-mnmwebsitesforyou@gmail.com sends through `smtp.gmail.com:587` (STARTTLS) and is read through `imap.gmail.com:993`
-with a Google **app password** (`auth: app_password`), signs as Michael Abate (persona `michael`), max 10/day.
+Changed 2026-12-03: Michael decided there will be NO app password, NO 2-Step Verification and the account password is
+never changed, so mnmwebsitesforyou@gmail.com sends through the **Gmail API with an OAuth2 refresh token**
+(`"transport": "gmail_api"`), not SMTP, and its replies/bounces are read through the Gmail API (read-only), not IMAP.
+It signs as Michael Abate (persona `michael`), max 10/day.
 
-1. 2-Step Verification must be on for mnmwebsitesforyou@gmail.com (Google Account > Security > 2-Step Verification).
-2. Google Account > Security > 2-Step Verification > App passwords > name it `mnm-sender` > create; store it without spaces.
-3. `secrets.env` key: `MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM` (Render env var of the same name).
-4. Push just that key: `python3 deploy/push_env_to_render.py --service-id srv-dc7ibn17lnhs73a9uojg --only MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM --deploy`
-5. Verify: `python3 deploy/check_logins.py` on the worker, then
-   `python3 deploy/box_relay.py cmd smoke_test --arg to=<one of our Zoho inboxes> --arg only=mnmwebsitesforyou@gmail.com`.
+1. Google Cloud: a project with the Gmail API enabled, OAuth consent screen **External**, an OAuth client of type
+   **Desktop**; download its JSON to `secrets-backup/gmail_oauth_client.json` and `chmod 600` it.
+2. Set the consent screen to **In production** (Publish app). While it is in Testing, Google expires the refresh token
+   after 7 days and the inbox then fails with `invalid_grant` (status / check_logins / check_replies print
+   `refresh token expired or revoked: re-run deploy/gmail_oauth_setup.py`). No verification is needed for a
+   single-owner app; the account sees an "unverified app" warning once while approving.
+3. On the box: `python3 deploy/gmail_oauth_setup.py --client-json /workspace/mnm-outreach/secrets-backup/gmail_oauth_client.json`
+   and approve as mnmwebsitesforyou@gmail.com (scopes `gmail.send` + `gmail.readonly`). It refuses any other account,
+   backs up secrets.env and appends `MNM_GMAIL_CLIENT_ID`, `MNM_GMAIL_CLIENT_SECRET`, `MNM_GMAIL_REFRESH_TOKEN`.
+4. Push only those three: `python3 deploy/push_env_to_render.py --service-id srv-dc7ibn17lnhs73a9uojg --only MNM_GMAIL_CLIENT_ID --only MNM_GMAIL_CLIENT_SECRET --only MNM_GMAIL_REFRESH_TOKEN --deploy`
+5. Verify: `python3 deploy/check_logins.py` on the worker (`gmail_api=ok`), then
+   `python3 deploy/box_relay.py cmd smoke_test --arg to=michael@getmnmwebsites.com --arg only=mnmwebsitesforyou@gmail.com`.
 
-Until the password exists, live runs simply skip this inbox (no error; the 9 Zoho inboxes are unchanged). Its
+Until all three values exist, live runs simply skip this inbox (no error; the 9 Zoho inboxes are unchanged). Its
 `"imap_scope": "ours_only"` makes `check_replies.py` ignore everything in that mailbox except DSN bounces for addresses
 we emailed, replies threaded to our sent Message-IDs, and List-Unsubscribe "unsubscribe" mails from people we emailed.
 Full details: `deploy/README.md`, section "Gmail inbox (10th sender)".

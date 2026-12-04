@@ -7,17 +7,20 @@
     python3 check_replies.py --eml a.eml   # classify local .eml files (no IMAP), for testing
 
 What it does
-  * Logs in to every enabled inbox in config.json over IMAPS (the inbox's own imap_host/imap_port if set,
-    else the global imap_host/imap_port from config.json; default imap.gmail.com:993)
+  * Logs in to every enabled SMTP-transport inbox in config.json over IMAPS (the inbox's own imap_host/imap_port
+    if set, else the global imap_host/imap_port from config.json; default imap.gmail.com:993)
     with the same app password send.py uses, and fetches with BODY.PEEK so nothing
     is marked read, moved or deleted.
+  * An inbox with "transport": "gmail_api" (the business Gmail) is read through the Gmail API instead
+    (OAuth scope gmail.readonly, GET requests only: users.messages.list, then users.messages.get
+    format=metadata for the header pre-filter and format=raw only for candidates). No IMAP for it.
   * Hard bounces (DSN status 5.x.x) and opt-outs -> appended to ../suppression.csv
     (email,reason,date), de-duplicated. Soft bounces (4.x.x) are only reported.
   * Interested replies and other human replies are listed in replies-report.md for
     Michael. No reply is ever sent.
   * Message-IDs already processed are remembered in replies-state.json.
 Most human replies go to mnmwebsitesforyou@gmail.com (Reply-To). That Gmail inbox is also the 10th
-sending inbox (its own imap_host imap.gmail.com) and holds all other business mail, so it has
+sending inbox (Gmail API) and holds all other business mail, so it has
 "imap_scope": "ours_only": only headers are peeked first, and the only mail kept is (a) DSN bounces
 for an address in our send log, (b) messages threaded (In-Reply-To/References) to a Message-ID in
 our send log, (c) "unsubscribe" List-Unsubscribe mails from an address we emailed. Everything else
@@ -35,7 +38,13 @@ from email.utils import parseaddr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mnm_common as C  # noqa: E402
-from send import Config, get_secret, imap_endpoint, load_secrets  # noqa: E402
+from send import Config, get_secret, imap_endpoint, load_secrets, transport_name  # noqa: E402
+import gmail_api as G  # noqa: E402
+
+
+def gmail_client(creds):
+    """Factory so tests can inject a fake Gmail API (no network in tests)."""
+    return G.GmailClient(creds)
 
 OPT_OUT_RE = re.compile(
     r"\b(unsubscribe|remove me|take me off|opt[ -]?out|stop emailing|stop e-mailing|do not (?:email|contact)|"
@@ -276,9 +285,15 @@ def check_inbox(ib, secret, days, seen, cfg, our_sent, sent_by_mid, imap_cls=ima
     host, port = imap_endpoint(ib, cfg)
     ours_only = (ib.get("imap_scope") or "").lower() == "ours_only"
     hf = (lambda hm: ours_only_candidate(hm, our_sent, sent_by_mid)) if ours_only else None
+    msgs = fetch_inbox(ib, secret, days, seen, imap_host=host, imap_port=port, imap_cls=imap_cls, header_filter=hf)
+    return _classify_all(ib, msgs, ours_only, seen, our_sent, sent_by_mid)
+
+
+def _classify_all(ib, msgs, ours_only, seen, our_sent, sent_by_mid):
+    """Shared by the IMAP and Gmail API paths: classify, apply the ours_only scope, attach the thread's
+    original recipient, remember the Message-ID."""
     results = []
-    for mid, m in fetch_inbox(ib, secret, days, seen, imap_host=host, imap_port=port, imap_cls=imap_cls,
-                              header_filter=hf):
+    for mid, m in msgs:
         r = classify(m, our_sent)
         if ours_only:
             r = scope_ours_only(m, r, our_sent, sent_by_mid)
@@ -288,6 +303,55 @@ def check_inbox(ib, secret, days, seen, cfg, our_sent, sent_by_mid, imap_cls=ima
         results.append(r)
         seen.add(mid)
     return results
+
+
+# --------------------------------------------------------------------------- #
+# Gmail API path (inboxes with "transport": "gmail_api"; scope gmail.readonly; GET requests only)
+# --------------------------------------------------------------------------- #
+GMAIL_META_HEADERS = ("Message-ID", "In-Reply-To", "References", "From", "Subject", "Content-Type")
+GMAIL_MAX_MESSAGES = 500
+
+
+def gmail_query(days):
+    """Everything newer than N days (Spam and Trash too: an opt-out Michael deleted still counts),
+    except our own sent mail, drafts and chats."""
+    return "in:anywhere newer_than:%dd -in:sent -in:drafts -in:chats" % max(1, int(days))
+
+
+def _headers_message(hdrs):
+    lines = "".join("%s: %s\n" % (name, re.sub(r"[\r\n]+", " ", value)) for name, value in hdrs.items())
+    return email.message_from_string(lines + "\n", policy=policy.default)
+
+
+def fetch_gmail(ib, client, days, seen, header_filter=None, own_addresses=(), max_messages=GMAIL_MAX_MESSAGES):
+    """Read-only: users.messages.list (paginated, bounded) -> users.messages.get format=metadata for the header
+    pre-filter -> format=raw only for candidates. Nothing is modified, labelled, trashed or marked read.
+    Unrelated mail is never downloaded or remembered."""
+    own = {C.norm_email(a) for a in own_addresses}
+    msgs = []
+    for gid in client.list_ids(gmail_query(days), max_total=max_messages):
+        meta = client.message_meta(gid, GMAIL_META_HEADERS)
+        if {"SENT", "DRAFT"} & set(meta["labelIds"]):
+            continue
+        hm = _headers_message(meta["headers"])
+        if C.norm_email(parseaddr(hm.get("From", ""))[1]) in own:
+            continue  # our own mail (e.g. Michael answering a prospect) is never a reply or an opt-out
+        mid = hm.get("Message-ID", "") or "gmail:%s:%s" % (ib["address"], gid)
+        if mid in seen:
+            continue
+        if header_filter is not None and not header_filter(hm):
+            continue
+        m = email.message_from_bytes(client.get_raw(gid), policy=policy.default)
+        msgs.append((mid, m))
+    return msgs
+
+
+def check_gmail_inbox(ib, client, days, seen, our_sent, sent_by_mid, own_addresses=()):
+    """Same as check_inbox, through the Gmail API instead of IMAP. Same ours_only logic, same results."""
+    ours_only = (ib.get("imap_scope") or "").lower() == "ours_only"
+    hf = (lambda hm: ours_only_candidate(hm, our_sent, sent_by_mid)) if ours_only else None
+    msgs = fetch_gmail(ib, client, days, seen, header_filter=hf, own_addresses=own_addresses)
+    return _classify_all(ib, msgs, ours_only, seen, our_sent, sent_by_mid)
 
 
 def main(argv=None):
@@ -317,7 +381,24 @@ def main(argv=None):
             results.append(r)
     else:
         secrets = load_secrets(cfg.secrets)
+        own = [i["address"] for i in cfg.inboxes] + [C.BUSINESS_EMAIL]
         for ib in cfg.inboxes:
+            if transport_name(ib) == "gmail_api":  # Gmail API (OAuth, gmail.readonly); IMAP is not used here
+                creds = G.load_creds(secrets)
+                if not G.creds_complete(creds):
+                    print("skip %s: no credential (%s missing)" % (ib["address"], ", ".join(G.missing_keys(creds))))
+                    continue
+                try:
+                    results += check_gmail_inbox(ib, gmail_client(creds), a.days, seen, our_sent, sent_by_mid, own)
+                except G.GmailAuthError as e:
+                    print("ERROR %s: auth problem (%s)" % (ib["address"], e.label()))
+                    if e.reason == "invalid_grant":
+                        print("!! %s: %s" % (ib["address"], G.INVALID_GRANT_HINT))
+                except G.GmailSoftError as e:  # message holds only a status code / exception class name
+                    print("ERROR %s: %s" % (ib["address"], e))
+                except Exception as e:
+                    print("ERROR %s: %s" % (ib["address"], type(e).__name__))
+                continue
             sec = get_secret(ib, secrets)
             if not sec:
                 print("skip %s: no credential" % ib["address"])

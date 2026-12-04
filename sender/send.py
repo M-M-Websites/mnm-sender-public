@@ -6,7 +6,7 @@ DEFAULT IS DRY-RUN. Nothing is sent unless ALL of these are true:
   * config.json has "live_enabled": true,
   * config.json has a real "mailing_address" (not the {MAILING_ADDRESS} placeholder),
   * the inbox has a password in the environment / secrets.env (live runs silently skip an enabled
-    inbox that has none yet, e.g. the Gmail inbox before its app password exists).
+    inbox that has none yet, e.g. the Gmail API inbox before its three MNM_GMAIL_* OAuth values exist).
 
 Commands
   python3 send.py enqueue drafts.json [--no-dns]    verify + dedupe drafts into queue-v2.json
@@ -32,7 +32,7 @@ window until that time; suppression, dedupe, lint, verifier and daily caps still
 
 Files (all inside sender/ unless config says otherwise):
   config.json        real config (gitignored).  config.example.json is the template.
-  secrets.env        KEY=VALUE app passwords (gitignored, chmod 600).  Env vars win.
+  secrets.env        KEY=VALUE app passwords + MNM_GMAIL_* OAuth values (gitignored, chmod 600).  Env vars win.
   queue-v2.json      the new sender's own queue (the live routine's ../queue.json is never written)
   send-log.csv       one row per attempt (live and dry-run, marked in the "mode" column)
   state.json         per-inbox counts + next allowed send time (state.dryrun.json in dry-run)
@@ -54,6 +54,9 @@ import cold_lint as L  # noqa: E402
 import cold_template as T  # noqa: E402
 import mnm_common as C  # noqa: E402
 import verify_email  # noqa: E402
+import gmail_api as G  # noqa: E402
+
+TRANSPORTS = ("smtp", "gmail_api")
 
 LOG_FIELDS = ["timestamp", "mode", "inbox", "to", "business", "state", "subject",
               "message_id", "result", "detail"]
@@ -108,6 +111,10 @@ class Config:
         self.smtp_port = int(cfg.get("smtp_port", 587))
         self.imap_host = cfg.get("imap_host", "imap.gmail.com")
         self.imap_port = int(cfg.get("imap_port", 993))
+        for ib in self.inboxes:
+            if transport_name(ib) not in TRANSPORTS:
+                raise SystemExit("inbox %s: unknown transport %r (use one of %s)"
+                                 % (ib.get("address"), ib.get("transport"), ", ".join(TRANSPORTS)))
 
     def address_ready(self):
         a = (self.mailing_address or "").strip()
@@ -143,8 +150,24 @@ def get_secret(inbox, secrets):
     return os.environ.get(k) or secrets.get(k)
 
 
+def transport_name(inbox):
+    """'smtp' (default, the Zoho inboxes) or 'gmail_api' (the business Gmail, OAuth refresh token)."""
+    return (inbox.get("transport") or "smtp").strip().lower()
+
+
+def credential_keys(inbox):
+    """Names (never values) of the env vars / secrets.env keys an inbox needs."""
+    return list(G.CRED_KEYS) if transport_name(inbox) == "gmail_api" else [secret_key(inbox)]
+
+
+def has_credential(inbox, secrets):
+    if transport_name(inbox) == "gmail_api":
+        return G.creds_complete(G.load_creds(secrets))
+    return bool(get_secret(inbox, secrets))
+
+
 def smtp_endpoint(inbox, cfg):
-    """(host, port) for one inbox: its own smtp_host/smtp_port if set (e.g. the Gmail inbox),
+    """(host, port) for one inbox: its own smtp_host/smtp_port if set (any SMTP inbox may),
     else the global config values (the Zoho inboxes)."""
     return (inbox.get("smtp_host") or cfg.smtp_host, int(inbox.get("smtp_port") or cfg.smtp_port))
 
@@ -261,6 +284,74 @@ class SmtpTransport:
                 raise smtplib.SMTPRecipientsRefused(refused)
 
 
+class SendResult:
+    """What a real send returned: the provider's id (Gmail API message id) and the RFC Message-ID that was
+    actually stored (ours, unless the provider replaced it; replies thread on whichever really went out)."""
+
+    def __init__(self, provider_id, message_id):
+        self.provider_id, self.message_id = provider_id, message_id
+
+
+class GmailApiTransport:
+    """Gmail API (users.messages.send) with an OAuth2 refresh token; for inboxes with "transport": "gmail_api".
+    The raw message is exactly what build_message() produced (From, Reply-To, List-Unsubscribe, our Message-ID,
+    persona signature + footer). Error mapping lives in gmail_api.py:
+      GmailAuthError (PermissionError) -> send_one's auth path (inbox disabled for the run)
+      GmailInvalidRecipient            -> SMTPRecipientsRefused 550 (permanent: suppression + bounced)
+      GmailSoftError                   -> send_one's generic path (15 min backoff, item stays queued)"""
+
+    def __init__(self, cfg, secrets, opener=None, clock=None):
+        self.cfg, self.secrets, self.opener, self.clock = cfg, secrets, opener, clock
+        self._client = None
+
+    def has_credential(self, inbox):
+        return G.creds_complete(G.load_creds(self.secrets))
+
+    def client(self):
+        creds = G.load_creds(self.secrets)
+        if not G.creds_complete(creds):
+            raise G.GmailAuthError("missing_credential")
+        if self._client is None or self._client.creds != creds:
+            self._client = G.GmailClient(creds, opener=self.opener, clock=self.clock)
+        return self._client
+
+    def send(self, inbox, msg):
+        c = self.client()
+        raw = msg.as_bytes(policy=msg.policy.clone(linesep="\r\n"))
+        try:
+            gid = c.send_raw(raw)
+        except G.GmailInvalidRecipient:
+            raise smtplib.SMTPRecipientsRefused({msg["To"]: (550, b"gmail api: invalid recipient address")})
+        mid = msg["Message-ID"]
+        try:  # record the Message-ID Gmail actually stored (it is sent already: never fail the send here)
+            got = c.message_meta(gid, ["Message-ID"])["headers"].get("message-id")
+            mid = got or mid
+        except Exception:  # noqa: BLE001
+            pass
+        return SendResult(gid, mid)
+
+
+class TransportRouter:
+    """Live transport: picks SMTP or the Gmail API per inbox (inbox["transport"], default "smtp")."""
+
+    def __init__(self, cfg, secrets, opener=None, clock=None):
+        self.secrets = secrets
+        self.smtp = SmtpTransport(cfg, secrets)
+        self.gmail = GmailApiTransport(cfg, secrets, opener=opener, clock=clock)
+
+    def for_inbox(self, inbox):
+        return self.gmail if transport_name(inbox) == "gmail_api" else self.smtp
+
+    def has_credential(self, inbox):
+        return self.for_inbox(inbox).has_credential(inbox)
+
+    def send(self, inbox, msg):
+        return self.for_inbox(inbox).send(inbox, msg)
+
+
+REAL_TRANSPORTS = (SmtpTransport, GmailApiTransport, TransportRouter)
+
+
 class DryRunTransport:
     def __init__(self):
         self.sent = []
@@ -280,7 +371,7 @@ class Sender:
         self.rng = rng or random.Random()
         self.out = out
         if mode == "live":
-            self.transport = transport or SmtpTransport(cfg, load_secrets(cfg.secrets))
+            self.transport = transport or TransportRouter(cfg, load_secrets(cfg.secrets))
             self.state_path = cfg.state
             self.queue_path = cfg.queue
         else:
@@ -320,12 +411,12 @@ class Sender:
         return self.state["days"].get(self._today().isoformat(), 0)
 
     def can_send_from(self, inbox):
-        """Live with the real SMTP transport: an enabled inbox with no credential yet (env var or
-        secrets.env) is silently skipped, so e.g. the Gmail inbox stays inert until its app password
-        exists and starts by itself once it does. Not an error and nothing is disabled. Dry-run and
-        injected test transports are unaffected. A WRONG password still goes through send_one's
-        auth-failure path (inbox disabled for the run)."""
-        if self.mode == "live" and isinstance(self.transport, SmtpTransport):
+        """Live with a real transport (SMTP, Gmail API or the router): an enabled inbox with no credential yet
+        (env var or secrets.env; for gmail_api all three MNM_GMAIL_* values) is silently skipped, so the Gmail
+        inbox stays inert until its OAuth values exist and starts by itself once they do. Not an error and
+        nothing is disabled. Dry-run and injected test transports are unaffected. A WRONG/expired credential
+        still goes through send_one's auth-failure path (inbox disabled for the run)."""
+        if self.mode == "live" and isinstance(self.transport, REAL_TRANSPORTS):
             return self.transport.has_credential(inbox)
         return True
 
@@ -499,11 +590,18 @@ class Sender:
             return False
         st = self._inbox_state(addr, today)
         try:
-            self.transport.send(inbox, msg)
+            res = self.transport.send(inbox, msg)
         except (smtplib.SMTPAuthenticationError, PermissionError) as e:
             self.disabled.add(addr)
-            self.log(addr, item, mid, "error", "auth problem; inbox disabled for this run: %s" % type(e).__name__)
+            reason = getattr(e, "reason", "") if isinstance(e, G.GmailAuthError) else ""
+            self.log(addr, item, mid, "error", "auth problem; inbox disabled for this run: %s%s"
+                     % (type(e).__name__, (" " + e.label()) if reason else ""))
             self.out("AUTH PROBLEM on %s - inbox disabled for this run" % addr)
+            if reason == "invalid_grant":
+                self.out("!! %s: %s" % (addr, G.INVALID_GRANT_HINT))
+                self.state.setdefault("auth_problems", {})[addr] = {
+                    "reason": "invalid_grant", "at": now.astimezone().isoformat(timespec="seconds")}
+                self._save_state()
             return False
         except smtplib.SMTPRecipientsRefused as e:
             # Permanent SMTP refusal (5xx): do-not-email list, forever. Soft/4xx leaves the item queued.
@@ -518,6 +616,11 @@ class Sender:
             self.log(addr, item, mid, "error", "%s: %s" % (type(e).__name__, str(e)[:200]))
             self._save_state()
             return False
+        detail = ""
+        if isinstance(res, SendResult):
+            mid = res.message_id or mid
+            detail = "gmail id %s" % G._safe(res.provider_id)
+        (self.state.get("auth_problems") or {}).pop(addr, None)
         st["sent_today"] += 1
         gap = self.rng.uniform(self.cfg.gap[0], self.cfg.gap[1])
         st["next_at"] = (now + timedelta(minutes=gap)).isoformat()
@@ -530,7 +633,7 @@ class Sender:
                         message_id=mid, sent_from=addr,
                         followups_stopped="one-time emails only; follow-ups cancelled")
         self.log(addr, item, mid, "would_send" if self.mode == "dry-run" else "sent",
-                 "dry-run, nothing sent" if self.mode == "dry-run" else "")
+                 "dry-run, nothing sent" if self.mode == "dry-run" else detail)
         self.out("%s %s -> %s (%s) via %s" % ("[DRY]" if self.mode == "dry-run" else "SENT",
                                                now.astimezone().strftime("%a %H:%M %Z"),
                                                item["to"], item["business"], addr))
@@ -619,10 +722,15 @@ def status(cfg, out=print):
     s = Sender(cfg, mode="live" if os.path.exists(cfg.state) else "dry-run", transport=DryRunTransport())
     today = s._today()
     out("Today (ET): %s   total sent: %d / %d" % (today, s.total_sent_today(), cfg.daily_total_cap))
+    secrets = load_secrets(cfg.secrets)
     for ib in cfg.inboxes:
         st = s._inbox_state(ib["address"], today.isoformat())
-        out("  %-40s cap %2d  sent %2d  creds %s" % (ib["address"], s.inbox_cap(ib, today), st["sent_today"],
-                                                     "yes" if get_secret(ib, load_secrets(cfg.secrets)) else "MISSING"))
+        out("  %-40s cap %2d  sent %2d  creds %s%s" % (ib["address"], s.inbox_cap(ib, today), st["sent_today"],
+                                                       "yes" if has_credential(ib, secrets) else "MISSING",
+                                                       "  (gmail api)" if transport_name(ib) == "gmail_api" else ""))
+    for addr, p in sorted((s.state.get("auth_problems") or {}).items()):
+        if p.get("reason") == "invalid_grant":
+            out("!! %s: %s (last failed send %s)" % (addr, G.INVALID_GRANT_HINT, p.get("at", "?")))
     from collections import Counter
     out("queue-v2: %s" % dict(Counter(q.get("status", "queued") for q in s.queue)))
     pending_fu = sum(1 for q in s.queue if q.get("status") == "sent" and not q.get("followups_stopped") and not q.get("replied"))

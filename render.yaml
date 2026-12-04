@@ -41,7 +41,12 @@ services:
         sync: false
       - key: MNM_SMTP_PASSWORD_TEAM_MNMWEBSITESHQ_COM
         sync: false
-      # 10th inbox: the business Gmail (Google app password, smtp.gmail.com / imap.gmail.com). Until this
-      # has a value the sender simply skips that inbox; the 9 Zoho inboxes are unaffected.
-      - key: MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM
+      # 10th inbox: the business Gmail, sent through the Gmail API with an OAuth2 refresh token (no app
+      # password, no SMTP/IMAP). Values come from deploy/gmail_oauth_setup.py via push_env_to_render.py.
+      # Until all three have values the sender simply skips that inbox; the 9 Zoho inboxes are unaffected.
+      - key: MNM_GMAIL_CLIENT_ID
+        sync: false
+      - key: MNM_GMAIL_CLIENT_SECRET
+        sync: false
+      - key: MNM_GMAIL_REFRESH_TOKEN
         sync: false

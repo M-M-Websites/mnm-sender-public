@@ -4,6 +4,10 @@ Covers: per-inbox SMTP/IMAP endpoint overrides, the Gmail inbox in the committed
 inbox with no credential (inert until its app password exists), auth failures, caps, persona/signature,
 check_replies "imap_scope": "ours_only" (the Gmail inbox holds all other business mail), check_logins,
 push_env_to_render --only, render.yaml. No network, no email, no real credentials.
+
+Note (2026-12-03): the REAL Gmail inbox now uses "transport": "gmail_api" (OAuth; see test_gmail_api.py). The
+GMAIL_INBOX dict below is kept as a synthetic SMTP inbox with per-inbox smtp/imap overrides: the generic override,
+credential-skip and ours_only-over-IMAP code it exercises is still valid and still used by SMTP inboxes.
 """
 import csv
 import io
@@ -36,7 +40,8 @@ import push_env_to_render as PE  # noqa: E402
 import worker as W          # noqa: E402
 
 GMAIL = "mnmwebsitesforyou@gmail.com"
-GMAIL_KEY = "MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM"
+GMAIL_KEY = "MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM"  # synthetic SMTP-style key (obsolete for the real inbox)
+GMAIL_OAUTH_KEYS = ("MNM_GMAIL_CLIENT_ID", "MNM_GMAIL_CLIENT_SECRET", "MNM_GMAIL_REFRESH_TOKEN")
 MON_10ET = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)   # Monday 10:00 ET
 SECRET = "Fake-App-Pw-not-real"
 GMAIL_INBOX = {"address": GMAIL, "from_name": "Michael Abate", "start_date": "2026-12-02", "auth": "app_password",
@@ -138,11 +143,11 @@ class CommittedConfig(unittest.TestCase):
         gm = [i for i in cfg["inboxes"] if i["address"] == GMAIL]
         self.assertEqual(len(gm), 1)
         gm = gm[0]
-        for k, v in (("from_name", "Michael Abate"), ("persona", "michael"), ("auth", "app_password"),
-                     ("enabled", True), ("smtp_host", "smtp.gmail.com"), ("smtp_port", 587),
-                     ("imap_host", "imap.gmail.com"), ("imap_port", 993), ("max_per_day", 10),
-                     ("imap_scope", "ours_only")):
+        # 2026-12-03: Gmail API (OAuth) instead of SMTP + app password; the smtp_*/imap_*/auth overrides are gone.
+        for k, v in (("from_name", "Michael Abate"), ("persona", "michael"), ("transport", "gmail_api"),
+                     ("enabled", True), ("max_per_day", 10), ("imap_scope", "ours_only")):
             self.assertEqual(gm[k], v, k)
+        self.assertFalse({"auth", "smtp_host", "smtp_port", "imap_host", "imap_port"} & set(gm))
         zoho = [i for i in cfg["inboxes"] if i["address"] != GMAIL]
         self.assertEqual(len(zoho), zoho_count)
         for ib in zoho:  # Zoho inboxes keep using the global endpoints and full ramp
@@ -153,7 +158,8 @@ class CommittedConfig(unittest.TestCase):
     def test_render_config(self):
         gm = self.check(os.path.join(DEPLOY, "config.render.json"), 9)
         self.assertEqual(gm["start_date"], "2026-12-02")
-        self.assertEqual(S.secret_key(gm), GMAIL_KEY)
+        # was: its secret key is MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM; now its credentials are the 3 OAuth values
+        self.assertEqual(S.credential_keys(gm), ["MNM_GMAIL_CLIENT_ID", "MNM_GMAIL_CLIENT_SECRET", "MNM_GMAIL_REFRESH_TOKEN"])
 
     def test_example_config(self):
         self.check(os.path.join(os.path.dirname(HERE), "config.example.json"), 9)
@@ -528,6 +534,8 @@ class PushEnvOnly(unittest.TestCase):
         self.sec = os.path.join(self.d, "secrets.env")
         with open(self.sec, "w") as fh:
             fh.write("MNM_SMTP_PASSWORD_A_X_COM=%s\n%s=%s\n" % (SECRET, GMAIL_KEY, SECRET))
+            # 2026-12-03: the Gmail inbox's real keys are now the three MNM_GMAIL_* OAuth values
+            fh.write("".join("%s=%s\n" % (k, SECRET) for k in GMAIL_OAUTH_KEYS))
 
     def tearDown(self):
         import shutil
@@ -535,8 +543,11 @@ class PushEnvOnly(unittest.TestCase):
 
     def test_expected_keys_come_from_config(self):
         want = PE.expected_keys(_load(os.path.join(DEPLOY, "config.render.json")))
-        self.assertEqual(len(want), 10)
-        self.assertIn(GMAIL_KEY, want)
+        # was: 10 keys incl. MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM; now 9 SMTP passwords + 3 Gmail OAuth values
+        self.assertEqual(len(want), 12)
+        self.assertNotIn(GMAIL_KEY, want)
+        self.assertTrue(set(GMAIL_OAUTH_KEYS) <= set(want))
+        self.assertEqual(len([k for k in want if k.startswith("MNM_SMTP_PASSWORD_")]), 9)
         self.assertEqual(PE.expected_keys({"inboxes": [{"address": "a@x.com"}, {"address": "b@x.com", "enabled": False}]}),
                          ["MNM_SMTP_PASSWORD_A_X_COM"])
 
@@ -578,13 +589,21 @@ class PushEnvOnly(unittest.TestCase):
             PE.main(["--service-id", "srv-abc", "--secrets", self.sec, "--dry-run",
                      "--config", os.path.join(DEPLOY, "config.render.json")])
         text = buf.getvalue()
-        self.assertIn("warning: expected 10", text)
+        self.assertIn("warning: expected 12", text)  # was 10 (9 Zoho + Gmail SMTP); now 9 Zoho + 3 Gmail OAuth values
         self.assertIn("would set %s (value hidden)" % GMAIL_KEY, text)
+        for k in GMAIL_OAUTH_KEYS:
+            self.assertIn("would set %s (value hidden)" % k, text)
         self.assertNotIn(SECRET, text)
         buf = io.StringIO()
         with redirect_stdout(buf):
             PE.main(["--service-id", "srv-abc", "--secrets", self.sec, "--dry-run", "--only", GMAIL_KEY])
         self.assertEqual(buf.getvalue().strip(), "would set %s (value hidden)" % GMAIL_KEY)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            PE.main(["--service-id", "srv-abc", "--secrets", self.sec, "--dry-run"]
+                    + [x for k in GMAIL_OAUTH_KEYS for x in ("--only", k)])
+        self.assertEqual(buf.getvalue().strip().splitlines(), ["would set %s (value hidden)" % k for k in sorted(GMAIL_OAUTH_KEYS)])
+        self.assertNotIn(SECRET, buf.getvalue())
 
 
 class DeployMisc(unittest.TestCase):
@@ -595,9 +614,13 @@ class DeployMisc(unittest.TestCase):
         self.assertTrue(found, "render.yaml not found in %s" % paths)
         with open(found[0]) as fh:
             y = fh.read()
-        self.assertIsNone(re.search(r"- key: %s\n\s+value:" % GMAIL_KEY, y))
-        self.assertRegex(y, r"- key: %s\n\s+sync: false\n" % GMAIL_KEY)
-        self.assertEqual(len(re.findall(r"- key: MNM_SMTP_PASSWORD_\w+\n\s+sync: false", y)), 10)
+        # 2026-12-03: the Gmail SMTP password key is obsolete (Gmail API now); the 3 OAuth values replace it.
+        self.assertNotIn(GMAIL_KEY, y)
+        for k in GMAIL_OAUTH_KEYS:
+            self.assertIsNone(re.search(r"- key: %s\n\s+value:" % k, y))
+            self.assertRegex(y, r"- key: %s\n\s+sync: false\n" % k)
+        self.assertEqual(len(re.findall(r"- key: MNM_SMTP_PASSWORD_\w+\n\s+sync: false", y)), 9)
+        self.assertEqual(len(re.findall(r"- key: MNM_GMAIL_\w+\n\s+sync: false", y)), 3)
 
     def test_worker_counts_gmail_credential(self):
         cfg = {"inboxes": [{"address": "a@x.com"}, dict(GMAIL_INBOX)]}

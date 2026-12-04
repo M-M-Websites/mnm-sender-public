@@ -43,7 +43,7 @@ def main(argv=None):
     if not is_internal(a.to):
         raise SystemExit("refusing: %s is not one of our own addresses" % a.to)
     cfg = send.Config(a.config)
-    tx = send.SmtpTransport(cfg, send.load_secrets(cfg.secrets))
+    tx = send.TransportRouter(cfg, send.load_secrets(cfg.secrets))  # SMTP for Zoho, Gmail API for the Gmail inbox
     inboxes = [i for i in cfg.inboxes if not a.only or i["address"] == a.only.lower()]
     ok = ok_main = 0
     jobs = [(ib, a.to) for ib in inboxes]
@@ -57,20 +57,27 @@ def main(argv=None):
                 "subject": "[M&M internal test %s] delivery check from %s" % (a.tag, ib["address"]),
                 "body": BODY.format(inbox=ib["address"], tag=a.tag)}
         msg = send.build_message(item, ib, cfg, datetime.now(timezone.utc))
+        mid = msg["Message-ID"]
         try:
-            tx.send(ib, msg)
+            r = tx.send(ib, msg)
             res = "sent"
+            if isinstance(r, send.SendResult):  # Gmail API: id + the Message-ID Gmail stored
+                res, mid = "sent (gmail id %s)" % send.G._safe(r.provider_id), r.message_id or mid
             ok += 1
             ok_main += to == a.to
         except smtplib.SMTPRecipientsRefused as e:
             res = "refused %s" % next(iter(e.recipients.values()))[0]
         except smtplib.SMTPAuthenticationError as e:
             res = "FAIL(auth %s)" % e.smtp_code
+        except send.G.GmailAuthError as e:
+            res = "FAIL(auth %s)" % e.label()
+        except send.G.GmailError as e:
+            res = "FAIL(%s)" % e
         except Exception as e:
             res = "FAIL(%s)" % type(e).__name__
-        print("%-30s -> %-55s %s  %s" % (ib["address"], to, res, msg["Message-ID"]), flush=True)
+        print("%-30s -> %-55s %s  %s" % (ib["address"], to, res, mid), flush=True)
         time.sleep(a.pause)
-    print("smoke: %d/%d accepted by the SMTP server (Zoho or Gmail)" % (ok, len(jobs)))
+    print("smoke: %d/%d accepted (Zoho SMTP or the Gmail API)" % (ok, len(jobs)))
     return 0 if ok_main == len(inboxes) else 1
 
 

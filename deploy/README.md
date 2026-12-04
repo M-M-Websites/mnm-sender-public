@@ -5,18 +5,19 @@ Render allows outbound SMTP 587 / IMAP 993 on paid services, which the old sandb
 
 | File | Purpose |
 |---|---|
-| `render.yaml` | Blueprint. 10 `MNM_SMTP_PASSWORD_*` (9 Zoho + the Gmail inbox) declared `sync: false` (no values in git). `MNM_MODE=dry-run`. |
+| `render.yaml` | Blueprint. 9 `MNM_SMTP_PASSWORD_*` (Zoho) + 3 `MNM_GMAIL_*` (Gmail API OAuth) declared `sync: false` (no values in git). `MNM_MODE=dry-run`. |
 | `deploy/worker.py` | Loop. ET weekday 09:00-17:00 window; `send.py run` only when `MNM_MODE=live` AND config `live_enabled` is true AND disk is seeded; `check_replies.py` once a day after 16:00 ET. Default (dry-run) = a daily `status` heartbeat only. |
 | `deploy/config.render.json` | Config with every data path under `/var/data`; copied to `/var/data/config.json` on start. `live_enabled: false`. |
 | `deploy/seed_disk.py` | Seeds `/var/data` from `/var/data/incoming/seed.tgz` if the disk has no leads yet (allow-listed names only, 0600, tarball deleted after). |
-| `deploy/check_logins.py` | Login-only test: SMTP 587 STARTTLS AUTH + IMAP 993 AUTH for every inbox, each on its own servers (Zoho, or Gmail for the Gmail inbox). Sends nothing, prints only `ok`/`FAIL(code)` per inbox. |
-| `deploy/push_env_to_render.py` | Run on the box (not on Render): reads `secrets.env` locally, PUTs the `MNM_SMTP_PASSWORD_*` env vars (one per enabled inbox in `config.render.json`, now 10) through the Render REST API; `--only KEY` pushes just one. Prints key names + HTTP status only. |
+| `deploy/check_logins.py` | Login-only test: SMTP 587 STARTTLS AUTH + IMAP 993 AUTH for every Zoho inbox; for the Gmail API inbox an OAuth token refresh + users.getProfile (address must match). Sends nothing, prints only `ok`/`FAIL(reason)` per inbox. |
+| `deploy/push_env_to_render.py` | Run on the box (not on Render): reads `secrets.env` locally, PUTs the `MNM_SMTP_PASSWORD_*` / `MNM_GMAIL_*` env vars (expected from `config.render.json`: 9 + 3 = 12) through the Render REST API; `--only KEY` (repeatable) pushes just those. Prints key names + HTTP status only. |
+| `deploy/gmail_oauth_setup.py` | Run on the box once: OAuth sign-in for mnmwebsitesforyou@gmail.com (PKCE, loopback), saves the 3 `MNM_GMAIL_*` values to `sender/secrets.env` (backup first, append-only). See "Gmail inbox (10th sender)". |
 
 Data (leads, queue, suppression, send log, state, secrets) is **never** in git; `.gitignore` blocks it.
 
 ## Go-live gates (all required, Michael approves)
-1. `python deploy/check_logins.py` on the worker shows `smtp=ok imap=ok` for every inbox (9 Zoho; the Gmail inbox shows
-   `FAIL(no credential)` until its app password is pushed, see "Gmail inbox (10th sender)").
+1. `python deploy/check_logins.py` on the worker shows `smtp=ok imap=ok` for every Zoho inbox and `gmail_api=ok` for the
+   Gmail inbox (it shows `FAIL(no credential ...)` until its OAuth values are pushed, see "Gmail inbox (10th sender)").
 2. Fresh seed uploaded right before cutover; live Gmail routine stopped (no double sending).
 3. `deploy/config.render.json` -> `"live_enabled": true` committed, AND env `MNM_MODE=live`.
 
@@ -87,7 +88,7 @@ that is not ours, never touches the queue, state or send log). After reply tests
   the same business name, or the same phone (when we have it) is blocked at enqueue and again right before send,
   against leads.csv, both queues and the live send log. Hard/permanent bounces, opt-outs and replies land in
   `suppression.csv` (`check_replies.py` for mail in the sending inboxes, including replies in the Gmail inbox that are
-  threaded to one of our sent Message-IDs once its app password exists; `send.py mark-replied EMAIL` for any other
+  threaded to one of our sent Message-IDs once its OAuth values exist (Gmail API, read-only); `send.py mark-replied EMAIL` for any other
   reply that arrives in the Gmail Reply-To inbox) and are never mailed again. Soft bounces are reported only.
   **The box routine must keep running `mark-replied` for every human reply it reads in the Gmail inbox, then
   `box_relay.py push-history`**: the worker only catches threaded replies, and only once the Gmail credential is set.
@@ -139,7 +140,7 @@ Daily capacity: each of the 9 Zoho inboxes may send 5/day on 2026-12-01..12-03, 
 (8, 11, 14, ... max 30). The Gmail inbox ramps the same way from 2026-12-02 but never above 10/day. Total cap 280/day
 (9 x 30 + 10). There are no follow-ups, so every slot is a new lead. `box_relay.py capacity` does the exact arithmetic
 for any day (`--date YYYY-MM-DD`), e.g. 45 on 12-01, 50 on 12-02/12-03, 77 on 12-04, up to 280. It counts the Gmail
-inbox even before its app password exists; until then the worker skips that inbox and up to its cap's worth of
+inbox even before its OAuth values exist; until then the worker skips that inbox and up to its cap's worth of
 drafts simply wait for the next day.
 Drafts you submit are sent by the worker on its own the same day, in recipients' business hours (9:00-16:30 local),
 weekdays, worker window 9:00-17:00 ET; whatever is left waits for the next business day.
@@ -158,35 +159,63 @@ Reply-To), so there are 10 sending inboxes: the 9 Zoho ones + this one. It is se
 rules as every inbox (one email per person/business ever, dedupe at enqueue and at send, suppression, cold_lint,
 recipient hours, gaps, ramp).
 
-* **Config** (`deploy/config.render.json` and `sender/config.json`): its own servers `smtp.gmail.com:587` (STARTTLS)
-  and `imap.gmail.com:993` (per-inbox `smtp_host`/`smtp_port`/`imap_host`/`imap_port`; the Zoho inboxes keep the global
-  `smtppro.zoho.com` / `imappro.zoho.com`), `from_name` Michael Abate, persona `michael` (signs "Michael Abate /
-  M&M Websites, Union City, GA"), `start_date` 2026-12-02, `"max_per_day": 10`, `"imap_scope": "ours_only"`.
-* **Inert until the password exists.** In live mode the sender silently skips an enabled inbox that has no credential
-  (env var or `secrets.env`): no error, nothing disabled, the 9 Zoho inboxes behave exactly as before. Once the Render
-  env var is set (and the worker restarted by the deploy), the Gmail inbox joins the rotation by itself. A wrong
-  password takes the normal auth-failure path: that inbox is disabled for the run, logged as an error, the others keep sending.
-* **Create the app password** (Michael, signed in as mnmwebsitesforyou@gmail.com):
-  1. 2-Step Verification must be ON for mnmwebsitesforyou@gmail.com (Google Account > Security > 2-Step Verification).
-  2. Google Account > Security > 2-Step Verification > App passwords. Name it `mnm-sender` and create it. Google shows
-     the 16-character password once (in groups of four); store it without the spaces.
-  3. On the box, add one line to `sender/secrets.env` (never in chat, git or logs):
-     `MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM=<the app password>`
-  4. Push only that key to the Render env var of the same name (`MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM`,
-     declared `sync: false` in `render.yaml`) and redeploy; the other nine are not re-sent:
-     `python3 deploy/push_env_to_render.py --service-id srv-dc7ibn17lnhs73a9uojg --only MNM_SMTP_PASSWORD_MNMWEBSITESFORYOU_GMAIL_COM --deploy`
+* **Transport: Gmail API + OAuth (since 2026-12-03).** Michael decided: no app password, no 2-Step Verification and the
+  Gmail account password is never changed. So this inbox does NOT use SMTP/IMAP. It has `"transport": "gmail_api"`:
+  sends with `POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send` (body `{"raw": <base64url of the exact
+  message send.py builds>}`), access token from `https://oauth2.googleapis.com/token` (grant `refresh_token`), cached
+  in memory until shortly before it expires. All other inboxes keep SMTP exactly as before (`send.TransportRouter`
+  picks per inbox; `send.py run`, `deploy/smoke_test.py` and status all use it). Stdlib only, no new dependencies.
+* **Credentials** (environment first, then `secrets.env`; never in git, chat or logs): `MNM_GMAIL_CLIENT_ID`,
+  `MNM_GMAIL_CLIENT_SECRET`, `MNM_GMAIL_REFRESH_TOKEN` (Render env vars of the same names, `sync: false` in
+  `render.yaml`). OAuth scopes: `https://www.googleapis.com/auth/gmail.send` (send) and
+  `https://www.googleapis.com/auth/gmail.readonly` (reply/bounce check; read-only). Nothing ever modifies, labels,
+  trashes or deletes mail in that account.
+* **Config** (`deploy/config.render.json`, `sender/config.json`, `sender/config.example.json`):
+  `{"address": "mnmwebsitesforyou@gmail.com", "from_name": "Michael Abate", "persona": "michael", "transport": "gmail_api",
+  "start_date": "2026-12-02", "enabled": true, "max_per_day": 10, "imap_scope": "ours_only"}`. It signs "Michael Abate /
+  M&M Websites, Union City, GA". The message keeps our From, Reply-To, List-Unsubscribe and Message-ID; after each send
+  the worker reads back the Message-ID Gmail stored (metadata only) and logs that one, plus `gmail id <id>` in the send
+  log detail, so reply threading always uses the Message-ID that really went out.
+* **Inert until the credentials exist.** In live mode an enabled inbox without all three values is silently skipped:
+  no error, nothing disabled, the 9 Zoho inboxes behave exactly as before; `send.py status` shows `creds MISSING`.
+  Once the Render env vars are set (and the deploy restarted the worker) the Gmail inbox joins the rotation by itself.
+* **Errors:** 401 / `invalid_grant` / `invalid_client` / missing credential = auth problem (inbox disabled for that run,
+  logged, never a crash, the draft stays queued). HTTP 400 that clearly says the recipient address is invalid = permanent
+  refusal (suppression.csv + bounced, like an SMTP 550). 429, 403 rate limits, 5xx and network errors = soft (15 min back
+  off for that inbox, draft stays queued). Response bodies and tokens are never printed or logged.
+* **Refresh-token expiry (important):** while the Google Cloud OAuth consent screen is in **Testing** status, Google
+  expires refresh tokens after **7 days**. Then every send/check from this inbox fails with `invalid_grant` and the inbox
+  is auto-disabled for each run; `send.py status`, `check_replies.py` and `check_logins.py` print
+  `refresh token expired or revoked: re-run deploy/gmail_oauth_setup.py`. Setting the app to **In production** (Google
+  Cloud > OAuth consent screen > Publish app; no verification needed for a single-owner app, the account sees an
+  "unverified app" warning once while approving) avoids the 7-day expiry.
+* **Set up the token (once, on the box, Michael approves in the browser):**
+  1. Google Cloud project with the Gmail API enabled, OAuth consent screen External, a **Desktop** OAuth client; save its
+     JSON as `secrets-backup/gmail_oauth_client.json` and `chmod 600` it.
+  2. `python3 deploy/gmail_oauth_setup.py --client-json /workspace/mnm-outreach/secrets-backup/gmail_oauth_client.json`
+     (`--no-browser` to only print the URL, `--paste-redirect` if the 127.0.0.1 page cannot be reached). Sign in as
+     mnmwebsitesforyou@gmail.com and allow both Gmail permissions. The script uses PKCE + a random state, requires a
+     refresh token and both scopes, checks with users.getProfile that the account IS mnmwebsitesforyou@gmail.com
+     (refuses any other account), backs up `sender/secrets.env` to `secrets-backup/secrets.env.bak-<timestamp>` and
+     appends the three `MNM_GMAIL_*` lines (if they already exist it refuses; `--replace-gmail` rewrites only those three
+     lines). It prints key names and scope names only, never a secret, and changes no Google account setting.
+  3. Push only those three keys and redeploy (the nine Zoho passwords are not re-sent):
+     `python3 deploy/push_env_to_render.py --service-id srv-dc7ibn17lnhs73a9uojg --only MNM_GMAIL_CLIENT_ID --only MNM_GMAIL_CLIENT_SECRET --only MNM_GMAIL_REFRESH_TOKEN --deploy`
 * **Verify:**
-  1. `python3 deploy/check_logins.py` on the worker: the `mnmwebsitesforyou@gmail.com` line shows `smtp=ok imap=ok`.
-  2. `python3 deploy/box_relay.py cmd smoke_test --arg to=michael@getmnmwebsites.com --arg only=mnmwebsitesforyou@gmail.com`
-     (any of our Zoho inboxes as `to`), then `python3 deploy/box_relay.py pull` and `show-cmd <id>`: one tagged
-     "[M&M internal test]" email from the Gmail inbox, `sent`.
-  3. `python3 deploy/box_relay.py cmd status`: the Gmail line shows `creds yes`.
+  1. `python3 deploy/check_logins.py` on the worker: the `mnmwebsitesforyou@gmail.com` line shows `gmail_api=ok` (token
+     refresh + users.getProfile, the returned address must be the inbox address; sends nothing).
+  2. `python3 deploy/box_relay.py cmd smoke_test --arg to=michael@getmnmwebsites.com --arg only=mnmwebsitesforyou@gmail.com`,
+     then `python3 deploy/box_relay.py pull` and `show-cmd <id>`: one tagged "[M&M internal test]" email from the Gmail
+     inbox, `sent (gmail id ...)`.
+  3. `python3 deploy/box_relay.py cmd status`: the Gmail line shows `creds yes  (gmail api)`.
 * **Caps and limits:** 5/day on its first 3 business days, +3 every 3 business days, never above 10/day
   (`max_per_day`), versus up to 30/day for each Zoho inbox. `daily_total_cap` is 280 (9 x 30 + 10). Gmail's own limit
   for a consumer account is about 500 messages/day; we stay far below it.
-* **Replies and bounces (`"imap_scope": "ours_only"`):** this inbox also holds Stripe, Cloudflare, Search Console and
-  client mail, so `check_replies.py` reads it read-only (readonly SELECT + BODY.PEEK; it never marks read, moves,
-  deletes or writes anything), peeks at headers first, and keeps only:
+* **Replies and bounces (`"imap_scope": "ours_only"`, via the Gmail API, no IMAP):** this inbox also holds Stripe,
+  Cloudflare, Search Console and client mail, so `check_replies.py` only issues GET requests: users.messages.list
+  (`in:anywhere newer_than:<days>d -in:sent -in:drafts -in:chats`, paginated, at most 500), then users.messages.get
+  `format=metadata` (headers only) for the pre-filter and `format=raw` only for candidates. Our own sent mail and drafts
+  are skipped. It keeps only:
   (a) DSN bounces whose recipient is an address in our send log,
   (b) messages whose In-Reply-To/References match a Message-ID in our send log (this also catches prospects replying
   to Zoho-sent mail, because Reply-To is this inbox),

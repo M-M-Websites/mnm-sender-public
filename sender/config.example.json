@@ -114,14 +114,10 @@
     {
       "address": "mnmwebsitesforyou@gmail.com",
       "from_name": "Michael Abate",
-      "start_date": "2026-12-14",
-      "auth": "app_password",
-      "enabled": true,
       "persona": "michael",
-      "smtp_host": "smtp.gmail.com",
-      "smtp_port": 587,
-      "imap_host": "imap.gmail.com",
-      "imap_port": 993,
+      "transport": "gmail_api",
+      "start_date": "2026-12-14",
+      "enabled": true,
       "max_per_day": 10,
       "imap_scope": "ours_only"
     }

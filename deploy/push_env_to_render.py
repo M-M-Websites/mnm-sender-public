@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Copy the MNM_SMTP_PASSWORD_* values (one per enabled inbox in deploy/config.render.json: 9 Zoho + the
-Gmail inbox = 10) from a local secrets.env into a Render service's environment variables, without ever
-printing a value.
+"""Copy the sender credentials from a local secrets.env into a Render service's environment variables, without
+ever printing a value. Expected keys come from deploy/config.render.json: one MNM_SMTP_PASSWORD_<ADDR> per enabled
+SMTP inbox (the 9 Zoho inboxes) + MNM_GMAIL_CLIENT_ID, MNM_GMAIL_CLIENT_SECRET, MNM_GMAIL_REFRESH_TOKEN for the
+Gmail API inbox (mnmwebsitesforyou@gmail.com) = 12 keys.
 
     python3 deploy/push_env_to_render.py --service-id srv-XXXXXXXX [--deploy] [--dry-run]
-        [--only MNM_SMTP_PASSWORD_<ADDR>]   (repeatable: push just these keys, leave the others alone)
+        [--only KEY]   (repeatable: push just these keys, leave the others alone), e.g. the Gmail OAuth values:
+                       --only MNM_GMAIL_CLIENT_ID --only MNM_GMAIL_CLIENT_SECRET --only MNM_GMAIL_REFRESH_TOKEN
         [--key-file /workspace/mnm-outreach/secrets-backup/render_api_key]
         [--secrets  /workspace/mnm-outreach/sender/secrets.env]
         [--config   deploy/config.render.json]   (only used to know which keys to expect)
 
 How it works
   * Reads the Render API key from --key-file (refuses to run if the file is group/world readable).
-  * Reads secrets.env and keeps ONLY keys that start with MNM_SMTP_PASSWORD_ (with --only: only those keys;
+  * Reads secrets.env and keeps ONLY keys that start with MNM_SMTP_PASSWORD_ or MNM_GMAIL_ (with --only: only those keys;
     a requested key that is missing from secrets.env is an error and nothing is pushed).
   * Warns (names only) when the keys found differ from the enabled inboxes in the config.
   * For each key: PUT https://api.render.com/v1/services/<id>/env-vars/<KEY>  body {"value": ...}.
@@ -33,24 +35,39 @@ import urllib.request
 
 API = "https://api.render.com/v1"
 PREFIX = "MNM_SMTP_PASSWORD_"
+GMAIL_PREFIX = "MNM_GMAIL_"
+PREFIXES = (PREFIX, GMAIL_PREFIX)  # the only key families this script will ever read or push
+GMAIL_KEYS = ("MNM_GMAIL_CLIENT_ID", "MNM_GMAIL_CLIENT_SECRET", "MNM_GMAIL_REFRESH_TOKEN")  # = sender/gmail_api.py
 DEFAULT_KEY_FILE = "/workspace/mnm-outreach/secrets-backup/render_api_key"
 DEFAULT_SECRETS = "/workspace/mnm-outreach/sender/secrets.env"
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.render.json")
 
 
 def expected_keys(cfg):
-    """MNM_SMTP_PASSWORD_* key names for every enabled inbox (same rule as send.secret_key)."""
-    return sorted(ib.get("password_env") or (PREFIX + re.sub(r"[^A-Z0-9]", "_", ib["address"].upper()))
-                  for ib in cfg.get("inboxes", []) if ib.get("enabled", True))
+    """Key names (never values) for every enabled inbox: MNM_SMTP_PASSWORD_<ADDR> for an SMTP inbox (same rule as
+    send.secret_key), the three MNM_GMAIL_* names for an inbox with "transport": "gmail_api"."""
+    keys = set()
+    for ib in cfg.get("inboxes", []):
+        if not ib.get("enabled", True):
+            continue
+        if (ib.get("transport") or "smtp").strip().lower() == "gmail_api":
+            keys.update(GMAIL_KEYS)
+        else:
+            keys.add(ib.get("password_env") or (PREFIX + re.sub(r"[^A-Z0-9]", "_", ib["address"].upper())))
+    return sorted(keys)
+
+
+def allowed_key(k):
+    return k.startswith(PREFIXES)
 
 
 def select_keys(pw_vars, only):
     """Restrict to --only keys. Raises SystemExit (names only) if a requested key is not in secrets.env."""
     if not only:
         return pw_vars
-    bad = [k for k in only if not k.startswith(PREFIX)]
+    bad = [k for k in only if not allowed_key(k)]
     if bad:
-        raise SystemExit("--only takes %s* key names, got: %s" % (PREFIX, ", ".join(bad)))
+        raise SystemExit("--only takes %s key names, got: %s" % (" / ".join(p + "*" for p in PREFIXES), ", ".join(bad)))
     missing = [k for k in only if k not in pw_vars]
     if missing:
         raise SystemExit("not in secrets.env (or empty): %s - nothing pushed" % ", ".join(missing))
@@ -76,7 +93,7 @@ def read_pw_vars(path):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 k, v = k.strip(), v.strip().strip('"').strip("'")
-                if k.startswith(PREFIX) and v:
+                if allowed_key(k) and v:
                     out[k] = v
     return out
 
@@ -120,7 +137,7 @@ def main(argv=None):
     ap.add_argument("--deploy", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only", action="append", default=[], metavar="KEY",
-                    help="push only this MNM_SMTP_PASSWORD_* key (repeatable); other env vars are not touched")
+                    help="push only this MNM_SMTP_PASSWORD_* / MNM_GMAIL_* key (repeatable); other env vars are not touched")
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="config used only to list the expected keys")
     a = ap.parse_args(argv)
     if not a.service_id.startswith("srv-"):
@@ -133,11 +150,11 @@ def main(argv=None):
         want = []
     if not a.only:
         if want and sorted(pw) != want:
-            print("warning: expected %d %s* keys (enabled inboxes in %s), found %d; missing: %s" % (
-                len(want), PREFIX, os.path.basename(a.config), len(pw),
-                ", ".join(k for k in want if k not in pw) or "-"))
-        elif not want and len(pw) < 10:
-            print("warning: expected at least 10 %s* keys, found %d" % (PREFIX, len(pw)))
+            print("warning: expected %d keys (enabled inboxes in %s), found %d; missing: %s; unexpected: %s" % (
+                len(want), os.path.basename(a.config), len(pw),
+                ", ".join(k for k in want if k not in pw) or "-", ", ".join(k for k in sorted(pw) if k not in want) or "-"))
+        elif not want and len(pw) < 12:
+            print("warning: expected at least 12 keys (9 %s* + 3 %s*), found %d" % (PREFIX, GMAIL_PREFIX, len(pw)))
     pw = select_keys(pw, a.only)
     if a.dry_run:
         for k in sorted(pw):

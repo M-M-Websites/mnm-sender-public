@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Login-only check for every enabled inbox: SMTP (587 STARTTLS AUTH) and IMAP (993 SSL LOGIN).
-Each inbox uses its own smtp_host/smtp_port/imap_host/imap_port when set (the Gmail inbox), else the global ones (Zoho).
+Each SMTP inbox uses its own smtp_host/smtp_port/imap_host/imap_port when set, else the global ones (Zoho).
+An inbox with "transport": "gmail_api" (the business Gmail) is checked instead with an OAuth token refresh +
+users.getProfile (the returned address must equal the inbox address): `address  gmail_api=ok|FAIL(<reason>)`.
+An expired/revoked refresh token prints FAIL(invalid_grant: refresh token expired or revoked: re-run
+deploy/gmail_oauth_setup.py).
 
     python3 deploy/check_logins.py [--config /var/data/config.json] [--secrets /path/secrets.env]
 
@@ -43,8 +47,8 @@ DEFAULT_ENDPOINTS = {"smtp": ("smtppro.zoho.com", 587), "imap": ("imappro.zoho.c
 
 
 def endpoint(inbox, cfg, proto):
-    """(host, port) for proto 'smtp'/'imap': the inbox's own <proto>_host/<proto>_port (e.g. the Gmail
-    inbox: smtp.gmail.com / imap.gmail.com), else the global config values, else the Zoho defaults."""
+    """(host, port) for proto 'smtp'/'imap' of an SMTP-transport inbox: its own <proto>_host/<proto>_port if set,
+    else the global config values, else the Zoho defaults. (The Gmail inbox uses the Gmail API, not this.)"""
     dh, dp = DEFAULT_ENDPOINTS[proto]
     host = inbox.get(proto + "_host") or cfg.get(proto + "_host") or dh
     port = int(inbox.get(proto + "_port") or cfg.get(proto + "_port") or dp)
@@ -83,9 +87,35 @@ def check_imap(host, port, user, pw, imap_cls=imaplib.IMAP4_SSL, timeout=30):
         return fail_label(e)
 
 
-def run(cfg, secrets, smtp_cls=smtplib.SMTP, imap_cls=imaplib.IMAP4_SSL, out=print, pause=2.0):
+def check_gmail_api(inbox, creds, opener=None):
+    """Gmail API inbox: refresh the access token and call users.getProfile (read-only, sends nothing).
+    ok only if the token belongs to this inbox's address. Returns ok / FAIL(<reason class>), never a secret."""
+    import gmail_api as G
+    if not G.creds_complete(creds):
+        return "FAIL(no credential: %s missing)" % ", ".join(G.missing_keys(creds))
+    try:
+        got = G.GmailClient(creds, opener=opener).profile_email()
+    except G.GmailAuthError as e:
+        return "FAIL(%s)" % e.label()
+    except G.GmailError as e:
+        return "FAIL(%s)" % e
+    except Exception as e:  # noqa: BLE001
+        return fail_label(e)
+    if got.strip().lower() != inbox["address"].strip().lower():
+        return "FAIL(wrong account: the token belongs to a different Gmail address; re-run deploy/gmail_oauth_setup.py)"
+    return "ok"
+
+
+def run(cfg, secrets, smtp_cls=smtplib.SMTP, imap_cls=imaplib.IMAP4_SSL, out=print, pause=2.0, http_opener=None):
     all_ok = True
     for ib in [i for i in cfg.get("inboxes", []) if i.get("enabled", True)]:
+        if (ib.get("transport") or "smtp").strip().lower() == "gmail_api":  # no SMTP/IMAP for this inbox
+            import gmail_api as G
+            creds = {k: (os.environ.get(k) or secrets.get(k) or "").strip() for k in G.CRED_KEYS}
+            g = check_gmail_api(ib, creds, opener=http_opener)
+            out("%-30s gmail_api=%s" % (ib["address"], g))
+            all_ok = all_ok and g == "ok"
+            continue
         key = secret_key(ib)
         pw = os.environ.get(key) or secrets.get(key)
         if not pw:
