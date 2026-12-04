@@ -19,6 +19,9 @@ What it does
   * Interested replies and other human replies are listed in replies-report.md for
     Michael. No reply is ever sent.
   * Message-IDs already processed are remembered in replies-state.json.
+  * Exit code: 0 = every inbox with a credential was checked (inboxes without one are skipped, not errors);
+    2 = at least one inbox failed (network/auth); everything read from the other inboxes is still applied and
+    remembered, and deploy/worker.py retries later that day (up to 3 tries).
 Most human replies go to mnmwebsitesforyou@gmail.com (Reply-To). That Gmail inbox is also the 10th
 sending inbox (Gmail API) and holds all other business mail, so it has
 "imap_scope": "ours_only": only headers are peeked first, and the only mail kept is (a) DSN bounces
@@ -379,7 +382,8 @@ def main(argv=None):
             r = classify(m, our_sent)
             r["inbox"] = os.path.basename(p)
             results.append(r)
-    else:
+    failed = []  # inboxes whose check raised (network, auth, ...): reported via the exit code, see below
+    if a.eml is None:
         secrets = load_secrets(cfg.secrets)
         own = [i["address"] for i in cfg.inboxes] + [C.BUSINESS_EMAIL]
         for ib in cfg.inboxes:
@@ -391,12 +395,15 @@ def main(argv=None):
                 try:
                     results += check_gmail_inbox(ib, gmail_client(creds), a.days, seen, our_sent, sent_by_mid, own)
                 except G.GmailAuthError as e:
+                    failed.append(ib["address"])
                     print("ERROR %s: auth problem (%s)" % (ib["address"], e.label()))
                     if e.reason == "invalid_grant":
                         print("!! %s: %s" % (ib["address"], G.INVALID_GRANT_HINT))
                 except G.GmailSoftError as e:  # message holds only a status code / exception class name
+                    failed.append(ib["address"])
                     print("ERROR %s: %s" % (ib["address"], e))
                 except Exception as e:
+                    failed.append(ib["address"])
                     print("ERROR %s: %s" % (ib["address"], type(e).__name__))
                 continue
             sec = get_secret(ib, secrets)
@@ -406,6 +413,7 @@ def main(argv=None):
             try:
                 results += check_inbox(ib, sec, a.days, seen, cfg, our_sent, sent_by_mid)
             except Exception as e:
+                failed.append(ib["address"])
                 print("ERROR %s: %s" % (ib["address"], type(e).__name__))
     n = apply_results(results, cfg.suppression, today, dry_run=a.dry_run)
     n_replied = apply_replied(results, cfg.suppression, today, [i["address"] for i in cfg.inboxes], dry_run=a.dry_run)
@@ -416,7 +424,14 @@ def main(argv=None):
     print(report)
     print("%s %d address(es) to suppression.csv" % ("would add" if a.dry_run else "added", n))
     print("%s %d replier(s) to suppression.csv (stops follow-ups)" % ("would add" if a.dry_run else "added", n_replied))
+    if failed:
+        # Everything that WAS read has been applied and remembered above. A non-zero exit makes deploy/worker.py
+        # leave replies_done unset and retry later the same day (max 3 tries/day), so a transient error on one
+        # inbox (e.g. ConnectionRefusedError) no longer skips that inbox until tomorrow.
+        print("%d inbox(es) failed: %s - exit 2 so the worker retries" % (len(failed), ", ".join(failed)))
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
