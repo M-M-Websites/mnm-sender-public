@@ -59,8 +59,16 @@ class GmailSoftError(GmailError):
 
 
 def _safe(s):
-    """Keep only a short code-like string (Google error codes / reasons). Never free text from a response."""
+    """Keep only a short code-like string (our own reason labels, Gmail message ids). Never free text."""
     return re.sub(r"[^A-Za-z0-9_.-]", "", str(s or ""))[:40]
+
+
+def _code(s):
+    """An error code/reason taken FROM a Google response: accepted only if it looks like one (letters and '_',
+    e.g. invalid_grant, rateLimitExceeded, RESOURCE_EXHAUSTED). Anything else becomes '' so a response that
+    echoed a token or other opaque value can never leak even partially into logs or exceptions."""
+    s = str(s or "")
+    return s if re.fullmatch(r"[A-Za-z_]{1,40}", s) else ""
 
 
 def _json(raw):
@@ -104,11 +112,11 @@ def api_error(status, raw):
     """Map a non-2xx Gmail API response to an exception. Only status + Google reason codes are kept."""
     err = _json(raw).get("error")
     err = err if isinstance(err, dict) else {}
-    reasons = {r.get("reason") for r in err.get("errors", []) if isinstance(r, dict)}
-    reasons.discard(None)
-    gstatus = str(err.get("status") or "")
-    message = str(err.get("message") or "")
-    first = _safe(sorted(reasons)[0]) if reasons else _safe(gstatus)
+    reasons = {_code(r.get("reason")) for r in err.get("errors", []) if isinstance(r, dict)}
+    reasons.discard("")
+    gstatus = _code(err.get("status"))
+    message = str(err.get("message") or "")  # only ever regex-tested, never printed
+    first = sorted(reasons)[0] if reasons else gstatus
     if status == 401:
         return GmailAuthError("http_401")
     if status == 429 or (status == 403 and (reasons & RATE_REASONS or gstatus == "RESOURCE_EXHAUSTED")):
@@ -127,7 +135,9 @@ def b64url(raw):
 
 
 def b64url_decode(s):
-    s = s or ""
+    """Gmail's base64url "raw" (padding optional). Whitespace/line breaks and existing '=' padding are tolerated,
+    and standard-alphabet '+' '/' decode too, so a format variation never drops a bounce or reply."""
+    s = re.sub(r"[\s=]", "", str(s or ""))
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
@@ -161,11 +171,11 @@ class GmailClient:
                 life = 3600
             self._exp = self.clock() + max(0, life - TOKEN_EARLY_REFRESH)
             return self._token
-        code = j.get("error") if isinstance(j.get("error"), str) else ""
-        if status in (400, 401, 403) and code not in ("", "temporarily_unavailable"):
-            raise GmailAuthError(code)
-        if status == 401:
-            raise GmailAuthError("http_401")
+        code = _code(j.get("error") if isinstance(j.get("error"), str) else "")
+        if status in (400, 401, 403) and code != "temporarily_unavailable":
+            # 4xx from the token endpoint is always a credential/client problem (invalid_grant, invalid_client,
+            # invalid_request, ...): auth path, never an endless soft retry. Unnameable bodies -> "token_error".
+            raise GmailAuthError(code or "token_error")
         raise GmailSoftError("token endpoint HTTP %d" % status)
 
     def invalidate(self):
@@ -198,11 +208,14 @@ class GmailClient:
     def profile_email(self):
         return str(self.api("GET", "/users/me/profile").get("emailAddress") or "")
 
-    def list_ids(self, q, max_total=500, page_size=100):
-        """users.messages.list, paginated and bounded. Read-only."""
+    def list_ids(self, q, max_total=500, page_size=100, include_spam_trash=False):
+        """users.messages.list, paginated and bounded. Read-only. include_spam_trash sets the API's
+        includeSpamTrash (by default the API leaves SPAM and TRASH out whatever the query says)."""
         ids, token = [], None
         while len(ids) < max_total:
             params = {"q": q, "maxResults": min(page_size, max_total - len(ids))}
+            if include_spam_trash:
+                params["includeSpamTrash"] = "true"
             if token:
                 params["pageToken"] = token
             j = self.api("GET", "/users/me/messages", params)

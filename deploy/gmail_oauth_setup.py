@@ -118,15 +118,40 @@ def auth_url(client, redirect_uri, challenge, state, login_hint):
     return client["auth_uri"] + "?" + urllib.parse.urlencode(q)
 
 
+SCHEME_HOST_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+ISSUER = "https://accounts.google.com"
+
+
+def redirect_query(text):
+    """The query part of whatever arrived: a full URL, a request target ("/?..."), a "?query", host:port/path?query,
+    or a bare query. Classified by how it STARTS, never by "://" anywhere: Google's real redirect query carries
+    unencoded URLs in its values (iss=https://accounts.google.com, scope=https://www.googleapis.com/...)."""
+    t = re.sub(r"[\r\n\t]", "", str(text or "")).strip().strip("\"'<>").strip()
+    if "#" in t:                                    # a fragment is never part of the query
+        t = t.split("#", 1)[0]
+    m = SCHEME_HOST_RE.match(t)
+    if m:                                           # http(s)://host[:port][/path]?query
+        rest = t[m.end():]
+        return rest.split("?", 1)[1] if "?" in rest else ""
+    if t.startswith("/"):                           # request target: /?query or /path?query
+        return t.split("?", 1)[1] if "?" in t else ""
+    if t.startswith("?"):
+        return t[1:]
+    q, e = t.find("?"), t.find("=")
+    if q != -1 and (e == -1 or q < e):              # 127.0.0.1:1234/?query (no scheme)
+        return t[q + 1:]
+    return t                                        # bare query: state=...&iss=https://...&code=...
+
+
 def parse_redirect(text):
-    """Query params (first values) from a full redirect URL or a bare query string."""
-    text = (text or "").strip()
-    query = urllib.parse.urlsplit(text).query if "://" in text else text.lstrip("/?")
-    if "?" in query and "=" not in query.split("?", 1)[0]:
-        query = query.split("?", 1)[1]
-    params = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+    """Query params (first values) from a full redirect URL or a bare query string (see redirect_query).
+    Values may contain unencoded "://", "/" and "?"; only "&" separates parameters."""
+    params = {k: v[0] for k, v in urllib.parse.parse_qs(redirect_query(text), keep_blank_values=True).items()}
     if params.get("error"):
-        raise SystemExit("Google returned an error instead of a code: %s" % G._safe(params["error"]))
+        raise SystemExit("Google returned an error instead of a code: %s" % (G._code(params["error"]) or "error"))
+    iss = params.get("iss")
+    if iss is not None and iss.rstrip("/") != ISSUER:   # RFC 9207: the response must come from Google
+        raise SystemExit("unexpected issuer in the redirect (not accounts.google.com); nothing saved")
     return params
 
 
@@ -144,15 +169,22 @@ def free_port():
     return port
 
 
-def start_loopback():
+def start_loopback(idle_timeout=5):
     """Loopback receiver on 127.0.0.1 (free port). Returns (redirect_uri, wait(timeout) -> query string or None).
     The request line holds the code, so nothing is ever logged."""
     result = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        # Browsers open speculative idle connections; without a socket timeout the single-threaded server would
+        # block on one of them forever and never read the real redirect. Idle sockets are dropped after a few s.
+        timeout = idle_timeout
+
         def do_GET(self):  # noqa: N802
-            q = urllib.parse.urlsplit(self.path).query
-            if "code=" in q or "error=" in q:
+            # The query holds unencoded URLs (iss=https://..., scope=https://...): take everything after the
+            # first "?" of the request target, and recognise it by its parameter NAMES, not substrings.
+            q = redirect_query(self.path)
+            keys = set(urllib.parse.parse_qs(q, keep_blank_values=True))
+            if "query" not in result and keys & {"code", "error"}:
                 result["query"] = q
             body = b"M&M sender: Google sign-in received. You can close this tab and go back to the terminal."
             self.send_response(200)
@@ -194,15 +226,28 @@ def exchange_code(client, code, verifier, redirect_uri, opener):
     j = G._json(raw)
     if status != 200 or not j.get("access_token"):
         err = j.get("error") if isinstance(j.get("error"), str) else ""
-        raise SystemExit("token exchange failed: HTTP %d %s" % (status, G._safe(err)))
+        raise SystemExit("token exchange failed: HTTP %d %s" % (status, G._code(err)))
     return j
+
+
+def granted_scopes(scope):
+    """Granted scopes from a token response. RFC 6749 says space-separated; also accept a JSON list, %-encoded
+    text, "+" or "," separators and a trailing "/", so a format variation never rejects a correct grant (and an
+    absent scope still means nothing was granted)."""
+    items = scope if isinstance(scope, (list, tuple)) else [scope]
+    out = set()
+    for s in items:
+        for part in re.split(r"[\s,+]+", urllib.parse.unquote(str(s or ""))):
+            if part:
+                out.add(part.rstrip("/"))
+    return out
 
 
 def check_tokens(tok):
     if not tok.get("refresh_token"):
         raise SystemExit("Google returned no refresh_token, so nothing was saved. Run the script again and approve "
                          "the consent screen (it asks for offline access with prompt=consent).")
-    granted = set(str(tok.get("scope") or "").split())
+    granted = granted_scopes(tok.get("scope"))
     missing = [s for s in SCOPES if s not in granted]
     if missing:
         raise SystemExit("missing permission(s): %s. Nothing saved. Run again and tick BOTH Gmail boxes on the "

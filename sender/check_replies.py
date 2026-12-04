@@ -313,8 +313,8 @@ GMAIL_MAX_MESSAGES = 500
 
 
 def gmail_query(days):
-    """Everything newer than N days (Spam and Trash too: an opt-out Michael deleted still counts),
-    except our own sent mail, drafts and chats."""
+    """Everything newer than N days (Spam and Trash too: an opt-out Michael deleted still counts; the list call
+    also sets includeSpamTrash=true, which the API needs for that), except our own sent mail, drafts and chats."""
     return "in:anywhere newer_than:%dd -in:sent -in:drafts -in:chats" % max(1, int(days))
 
 
@@ -329,7 +329,7 @@ def fetch_gmail(ib, client, days, seen, header_filter=None, own_addresses=(), ma
     Unrelated mail is never downloaded or remembered."""
     own = {C.norm_email(a) for a in own_addresses}
     msgs = []
-    for gid in client.list_ids(gmail_query(days), max_total=max_messages):
+    for gid in client.list_ids(gmail_query(days), max_total=max_messages, include_spam_trash=True):
         meta = client.message_meta(gid, GMAIL_META_HEADERS)
         if {"SENT", "DRAFT"} & set(meta["labelIds"]):
             continue
