@@ -23,15 +23,26 @@ The box files leads.csv / queue.json / suppression.csv stay the source of truth 
         today's new-lead slots = inbox caps (ramp) minus already sent/submitted (caps go 100% to new leads).
   python3 deploy/box_relay.py purge-internal      drop our own test addresses from queue.json
   python3 deploy/box_relay.py show-cmd <ID>
+  python3 deploy/box_relay.py index [--reseed]
+        show / republish the relay index (inbox/index.json); --reseed rebuilds it with ONE KV list.
+
+Relay index: every inbox/drafts|cmd key this box writes is recorded in a local, file-locked ledger
+(relay-index.json next to leads.csv, 0600, key names only) and published as inbox/index.json right after the key
+itself. The Render worker reads that one key per sync instead of listing KV (free plan: 1,000 list ops/day). `pull`
+drops keys the worker reports as processed, re-checks entries older than 3 days, and republishes only on change
+(or when the remote index is missing). The first run with no ledger seeds it with a single KV list.
 """
 import argparse
 import csv
+import fcntl
+import hashlib
 import io
 import json
 import os
 import shutil
 import sys
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -40,7 +51,10 @@ sys.path.insert(0, HERE)
 import mnm_common as C  # noqa: E402
 import cold_lint as COLD_LINT  # noqa: E402
 from relay_client import DEFAULT_URL, Relay  # noqa: E402
-from relay_sync import is_internal, is_system_sender, ID_RE  # noqa: E402
+from relay_sync import is_internal, is_system_sender, ID_RE, INDEX_KEY, INBOX_KEY_RE, read_index  # noqa: E402
+
+LEDGER_NAME = "relay-index.json"
+STALE_RECHECK_SECONDS = 3 * 24 * 3600
 
 DRAFT_KEYS = ("to", "subject", "body", "business", "state")
 
@@ -57,12 +71,99 @@ def new_id(prefix):
     return "%s-%s" % (prefix, datetime.now().strftime("%Y%m%d-%H%M%S"))
 
 
+class RelayIndex:
+    """Owner of inbox/index.json. Only the box writes inbox/* keys, so only the box writes the index: no two writers,
+    no read-modify-write race across Cloudflare locations, and the Render worker's role stays write-outbox-only.
+    The local ledger (strongly consistent, flock-ed) is the truth; inbox/index.json is its published copy."""
+
+    def __init__(self, root, relay, out=print, clock=None):
+        self.path = os.path.join(root, LEDGER_NAME)
+        self.relay, self.out = relay, out
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+
+    @contextmanager
+    def _locked(self):
+        fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _now(self):
+        return self.clock().isoformat(timespec="seconds")
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return None
+        with open(self.path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _save(self, led):
+        _write600(self.path, json.dumps(led, indent=1, sort_keys=True).encode())
+
+    def _seed(self):
+        """No ledger yet (first run of this code, or the file was lost): ONE KV list of inbox/ plus whatever an
+        existing remote index lists, so keys written before the index are never dropped."""
+        keys = {k for k in self.relay.list("inbox/", source="kv") if INBOX_KEY_RE.match(k)}
+        keys |= {k for k in (read_index(self.relay) or set()) if INBOX_KEY_RE.match(k)}
+        self.out("relay index: seeded from one KV list (%d pending key(s))" % len(keys))
+        now = self._now()
+        return {"v": 1, "seeded_at": now, "keys": {k: now for k in sorted(keys)}, "published": ""}
+
+    @staticmethod
+    def _sha(keys):
+        return hashlib.sha256(json.dumps(sorted(keys)).encode()).hexdigest()
+
+    def update(self, add=(), processed=None, prune_stale=False, verify_remote=False, reseed=False):
+        """Add keys, drop processed ones ({"drafts": ids, "cmd": ids}), optionally re-check entries older than
+        3 days (dropped only if the key no longer exists), then publish if anything changed. Never raises on a
+        failed publish: the ledger keeps the change and the next box command republishes it."""
+        with self._locked():
+            led = None if reseed else self.load()
+            if led is None:
+                old = self.load() if reseed else None
+                led = self._seed()
+                if old:  # a reseed never forgets what the ledger already knew
+                    for k, at in old.get("keys", {}).items():
+                        led["keys"].setdefault(k, at)
+            now = self._now()
+            for k in add:
+                if INBOX_KEY_RE.match(k):
+                    led["keys"].setdefault(k, now)
+            dropped = 0
+            for k in list(led["keys"]):
+                kind, name = k.split("/")[1], k.rsplit("/", 1)[1][:-len(".json")]
+                if processed and name in processed.get(kind, ()):
+                    led["keys"].pop(k)
+                    dropped += 1
+                elif prune_stale:
+                    age = (self.clock() - datetime.fromisoformat(led["keys"][k])).total_seconds()
+                    if age >= STALE_RECHECK_SECONDS and self.relay.get(k) is None:
+                        led["keys"].pop(k)
+                        dropped += 1
+            self._save(led)
+            sha = self._sha(led["keys"])
+            need = led.get("published") != sha or (verify_remote and read_index(self.relay) is None)
+            if need:
+                try:
+                    self.relay.put_json(INDEX_KEY, {"v": 1, "updated_at": now, "keys": sorted(led["keys"])})
+                    led["published"] = sha
+                    self._save(led)
+                except Exception as e:  # noqa: BLE001 - keep going; republished by the next box command
+                    self.out("WARNING relay index publish failed (%s); it is retried on the next box command"
+                             % type(e).__name__)
+            return {"pending": len(led["keys"]), "dropped": dropped, "published": bool(need and led["published"] == sha)}
+
+
 class Box:
     def __init__(self, root, relay, out=print):
         self.root, self.relay, self.out = root, relay, out
         self.leads = os.path.join(root, "leads.csv")
         self.queue = os.path.join(root, "queue.json")
         self.supp = os.path.join(root, "suppression.csv")
+        self.index = RelayIndex(root, relay, out)
 
     # ------------------------------------------------------------------ #
     def push_history(self):
@@ -95,6 +196,7 @@ class Box:
         C.save_json_atomic(self.queue, q)
         self._set_lead_status({C.norm_email(d["to"]): ("queued", None) for d in drafts}, only_from=("", "new", "drafted", "queued"))
         self.relay.put_json("inbox/drafts/%s.json" % did, drafts)
+        self.index.update(add=["inbox/drafts/%s.json" % did])  # after the key itself
         self.push_history()
         self.out("submitted %d draft(s) as %s" % (len(drafts), did))
         return did
@@ -104,6 +206,7 @@ class Box:
         body = dict(args or {})
         body["cmd"] = name
         self.relay.put_json("inbox/cmd/%s.json" % cid, body)
+        self.index.update(add=["inbox/cmd/%s.json" % cid])  # after the key itself
         self.out("queued command %s (%s)" % (cid, name))
         return cid
 
@@ -111,6 +214,7 @@ class Box:
     def pull(self, save_dir=None):
         st = self.relay.get_json("outbox/status.json")
         if st is None:
+            self.index.update(verify_remote=True)  # seed / republish the index even before the first status
             self.out("no status from the worker yet")
             return None
         save_dir = save_dir or os.path.join(self.root, "relay-out")
@@ -121,6 +225,8 @@ class Box:
             if b is not None:
                 _write600(os.path.join(save_dir, name), b)
         summary = self.merge(st, self.relay.get("outbox/suppression.csv"))
+        self.index.update(processed={"drafts": set(st.get("drafts") or {}), "cmd": set(st.get("cmds") or {})},
+                          prune_stale=True, verify_remote=True)
         self.push_history()
         self.out("worker status updated_at %s (UTC) mode=%s" % (st.get("updated_at"), st.get("mode")))
         self.out("merge: %s" % summary)
@@ -331,6 +437,8 @@ def main(argv=None):
     cp.add_argument("--date")
     sc = sub.add_parser("show-cmd")
     sc.add_argument("id")
+    ix = sub.add_parser("index", help="show / republish the relay index (inbox/index.json)")
+    ix.add_argument("--reseed", action="store_true", help="rebuild from ONE KV list (keeps what the ledger knew)")
     a = ap.parse_args(argv)
     tokens = a.tokens or os.path.join(a.root, "secrets-backup", "relay_tokens.env")
     box = Box(a.root, Relay(load_token(tokens), a.url))
@@ -355,6 +463,9 @@ def main(argv=None):
         box.purge_internal()
     elif a.cmd == "capacity":
         box.capacity(datetime.strptime(a.date, "%Y-%m-%d").date() if a.date else None)
+    elif a.cmd == "index":
+        res = box.index.update(verify_remote=True, reseed=a.reseed)
+        print("relay index: %d pending key(s), dropped %d, published %s" % (res["pending"], res["dropped"], res["published"]))
     elif a.cmd == "show-cmd":
         st = box.relay.get_json("outbox/status.json", {}) or {}
         r = (st.get("cmds") or {}).get(a.id)

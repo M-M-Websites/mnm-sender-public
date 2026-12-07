@@ -45,7 +45,7 @@ class FakeRelay:
     def delete(self, k):
         self.d.pop(k, None)
 
-    def list(self, prefix=""):
+    def list(self, prefix="", source=None):  # source="kv": a real KV list (one-time seeding / reconciliation)
         return sorted(k for k in self.d if k.startswith(prefix))
 
 

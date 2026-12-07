@@ -30,10 +30,35 @@ Code: `deploy/relay/worker.js` (no secrets; only SHA-256 hashes of the tokens ar
 
 * Two bearer tokens, two roles. Box token (only on the box, `secrets-backup/relay_tokens.env`) may
   write `box/*` + `inbox/*`. Worker token (Render env `MNM_RELAY_TOKEN`) may write only `outbox/*` and
-  delete `inbox/*`. No token = 401. Nothing PII ever goes in git (public or private).
+  delete `inbox/*` except `inbox/index.json`. No token = 401. Nothing PII ever goes in git (public or private).
 * Keys: `box/leads.csv`, `box/queue.json`, `box/suppression.csv` (history snapshot from the box) ·
-  `inbox/drafts/<id>.json` (new drafts) · `inbox/cmd/<id>.json` (commands) · `outbox/status.json`,
+  `inbox/drafts/<id>.json` (new drafts) · `inbox/cmd/<id>.json` (commands) · `inbox/index.json` (index of
+  pending `inbox/drafts|cmd` keys, written only by the box) · `outbox/status.json`,
   `outbox/suppression.csv`, `outbox/send-log.csv`, `outbox/replies-report.md` (worker results).
+* **No KV list polling (2026-12-07).** Cloudflare's free plan allows 1,000 KV *list* ops/day; the old two
+  lists per 5-minute sync used ~570-712. Now:
+  - The box is the only writer of `inbox/*`, so it owns the index: every `submit` / `cmd` / `mark-replied`
+    records the key in a local flock-ed ledger (`relay-index.json` next to `leads.csv`, 0600, key names only) and
+    publishes `inbox/index.json` right after the key itself. `pull` drops the ids the worker reports as processed
+    (status `drafts` / `cmds`), re-checks entries older than 3 days (dropped only if the key is gone), and
+    republishes only on change or when the remote index is missing. The first run with no ledger seeds it with ONE
+    KV list (`source=kv`) plus any existing remote index, so keys written before the index are kept.
+    `python3 deploy/box_relay.py index [--reseed]` shows / republishes / rebuilds it.
+  - The Render worker reads `inbox/index.json` with one GET per sync (no list), never writes it, and remembers
+    processed + deleted keys in `relay-state.json`, so entries the box has not pruned yet cost no reads or deletes.
+    A key in the index that is not readable yet (KV is eventually consistent) is retried, never marked processed;
+    after 24 h it is recorded as vanished (and pruned by the box). It lists KV only (a) once per disk
+    (`index_reconciled`, `source=kv`) to catch pre-index keys and (b) while no index exists at all.
+  - `worker.js` answers `GET /v1/list?prefix=inbox/...` from the index (keeping only keys that still exist: KV
+    reads, not list ops), so clients that still call `/v1/list` also stop costing list ops. A real KV list
+    happens only with `source=kv`, for prefixes outside `inbox/`, when the index is missing/malformed, or when
+    more than 200 entries would need checking. Index PUTs are validated (`{"keys": [inbox/drafts|cmd/<id>.json]}`).
+  - Budget (simulated busy send day, `sender/tests/test_relay_index.py`): 0 list ops, ~110 writes, ~1,250 reads
+    (free plan: 1,000 lists, 1,000 writes, 100,000 reads per day). Sync interval and send timing are unchanged.
+  - Rollout order (each step is compatible with the others in any state): (1) box code (this folder; the next
+    hourly `pull` seeds + publishes the index; the current worker ignores it), (2) redeploy `deploy/relay/worker.js`
+    (`wrangler deploy`; old Render code's lists are then served from the index), (3) Render worker (git push of
+    `deploy/relay_sync.py` + `relay_client.py`; its first sync does the one-time `source=kv` reconciliation).
 * Worker side (`deploy/relay_sync.py`, called by `worker.py` every `worker.sync_minutes` = 5 and
   after every send run): installs the box history on the disk (this is also the disk seed), unions
   suppression, runs `send.py enqueue` on each new drafts file (verify + dedupe + content rules) and

@@ -74,5 +74,11 @@ class Relay:
     def delete(self, key):
         self._req("DELETE", self._k(key))
 
-    def list(self, prefix=""):
-        return json.loads(self._req("GET", "/v1/list?prefix=" + urllib.parse.quote(prefix, safe="")).decode())
+    def list(self, prefix="", source=None):
+        """Key names under prefix. For inbox/* the relay Worker answers from the box-maintained index
+        (inbox/index.json) without a KV list operation; source="kv" forces a real KV list (one-time seeding /
+        reconciliation only: KV list ops are capped at 1,000/day on the free plan)."""
+        q = "/v1/list?prefix=" + urllib.parse.quote(prefix, safe="")
+        if source == "kv":
+            q += "&source=kv"
+        return json.loads(self._req("GET", q).decode())
